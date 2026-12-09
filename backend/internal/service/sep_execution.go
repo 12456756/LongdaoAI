@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -201,6 +202,9 @@ func (s *SEPService) AuthorizeGateway(ctx context.Context, r *http.Request, key 
 		token, image := computePeakAwareMultipliers(key, base, time.Now())
 		video := resolveVideoRateMultiplier(key, base)
 		e := copyKey.SEP
+		if e.Kind == "chat" {
+			e.chatUntrackedDispatch = new(atomic.Bool)
+		}
 		e.ComputeRequestID = sepRandom("compute_")
 		e.ExecutionID = id
 		e.Model = model
@@ -311,6 +315,19 @@ func (s *SEPService) FinishGateway(ctx context.Context, key *APIKey, status int)
 		}
 		return
 	}
+	if e.Kind == "chat" && status >= http.StatusBadRequest &&
+		(e.chatUntrackedDispatch == nil || !e.chatUntrackedDispatch.Load()) {
+		rejected := *e
+		rejected.chatRejected = true
+		result, err := s.FinalizeUsage(ctx, &rejected, &UsageBillingCommand{
+			RequestID: e.ComputeRequestID, APIKeyID: key.ID, UserID: key.UserID,
+		}, nil)
+		if err != nil {
+			slog.Error("sep.chat_rejection_billing_failed", "compute_request_id", e.ComputeRequestID, "reason", safeVideoError(err))
+		} else if result.Applied {
+			return
+		}
+	}
 	// Until usage evidence commits, a successful response is not a final fee.
 	state := "running"
 	if status >= 400 {
@@ -325,12 +342,13 @@ func (s *SEPService) FinalizeUsage(ctx context.Context, e *SEPExecution, cmd *Us
 	if e.Kind == "video" && !e.MediaFinal {
 		return s.SavePendingMedia(ctx, e, cmd, log)
 	}
-	if e.MediaTerminalStatus == "" && !sepHasFeeEvidence(e, cmd, log) {
-		_, err := s.db.ExecContext(ctx, `UPDATE sep_executions SET execution_status='completed',fee_status='reconciling',updated_at=NOW(),resource_version=resource_version+1 WHERE id=$1 AND fee_status<>'final'`, e.ComputeRequestID)
+	if e.MediaTerminalStatus == "" && !e.chatRejected && !sepHasFeeEvidence(e, cmd, log) {
+		const problem = "上游未提供可确认的 Token 用量，实际费用需要核对"
+		_, err := s.db.ExecContext(ctx, `UPDATE sep_executions SET execution_status='completed',fee_status='reconciling',billing_error=$2,updated_at=NOW(),resource_version=resource_version+1 WHERE id=$1 AND fee_status<>'final'`, e.ComputeRequestID, problem)
 		if err != nil {
 			return nil, err
 		}
-		return nil, sepConflict("USAGE_EVIDENCE_MISSING", "上游未提供可确认的 Token 用量，实际费用需要核对")
+		return nil, sepConflict("USAGE_EVIDENCE_MISSING", problem)
 	}
 	cost := cmd.BalanceCost
 	if cmd.SubscriptionCost > 0 {
@@ -395,10 +413,19 @@ func (s *SEPService) FinalizeUsage(ctx context.Context, e *SEPExecution, cmd *Us
 		return nil, err
 	}
 	if fee == "final" {
-		if oldEvidence != evidence {
+		if !e.chatRejected && oldEvidence != evidence {
 			return nil, sepConflict("FINAL_FEE_CONFLICT", "已确认费用证据不一致，需要人工核对")
 		}
 		return &UsageBillingApplyResult{Applied: false}, nil
+	}
+	if e.chatRejected {
+		eligible, err := canFinalizeRejectedSEPChat(ctx, tx, e.ComputeRequestID)
+		if err != nil {
+			return nil, err
+		}
+		if !eligible {
+			return &UsageBillingApplyResult{Applied: false}, nil
+		}
 	}
 	if err = lockSEPMediaOutcome(ctx, tx, e, cmd); err != nil {
 		return nil, err
@@ -408,7 +435,11 @@ func (s *SEPService) FinalizeUsage(ctx context.Context, e *SEPExecution, cmd *Us
 		usage["video_count"] = log.VideoCount
 		usage["video_duration_seconds"] = log.VideoDurationSeconds
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE sep_executions SET execution_status='completed',fee_status='final',billing_error='',gross_usd=$1,gross_cny=$2,bill_id=$3,bill_version=1,fee_evidence_hash=$4,usage=$5,account_id=COALESCE(NULLIF($6,0),account_id),finalized_at=NOW(),updated_at=NOW(),resource_version=resource_version+1 WHERE id=$7`, usd.String(), gross, sepRandom("bill_"), evidence, string(sepJSON(usage)), cmd.AccountID, e.ComputeRequestID)
+	state := "completed"
+	if e.chatRejected {
+		state = "failed"
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE sep_executions SET execution_status=$8,fee_status='final',billing_error='',gross_usd=$1,gross_cny=$2,bill_id=$3,bill_version=1,fee_evidence_hash=$4,usage=$5,account_id=COALESCE(NULLIF($6,0),account_id),finalized_at=NOW(),updated_at=NOW(),resource_version=resource_version+1 WHERE id=$7`, usd.String(), gross, sepRandom("bill_"), evidence, string(sepJSON(usage)), cmd.AccountID, e.ComputeRequestID, state)
 	if err != nil {
 		return nil, err
 	}
@@ -433,6 +464,26 @@ func (s *SEPService) FinalizeUsage(ctx context.Context, e *SEPExecution, cmd *Us
 	return &UsageBillingApplyResult{Applied: true}, nil
 }
 
+// The caller holds the execution row lock also used to claim upstream dispatch.
+func canFinalizeRejectedSEPChat(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
+	var eligible bool
+	err := tx.QueryRowContext(ctx, `
+SELECT kind='chat' AND fee_status IN ('pending','reconciling')
+    AND dispatched_at IS NULL AND account_id IS NULL AND provider_request_id IS NULL AND task_id IS NULL
+    AND usage IS NULL AND pending_usage IS NULL
+    AND gross_usd IS NULL AND gross_cny IS NULL AND bill_id IS NULL AND fee_evidence_hash IS NULL
+    AND NOT EXISTS (SELECT 1 FROM usage_logs u WHERE u.api_key_id=x.api_key_id AND u.request_id=x.id)
+    AND NOT EXISTS (SELECT 1 FROM usage_billing_dedup d WHERE d.api_key_id=x.api_key_id
+        AND d.request_id IN (x.id, 'sep-account:' || x.id))
+    AND NOT EXISTS (SELECT 1 FROM usage_billing_dedup_archive d WHERE d.api_key_id=x.api_key_id
+        AND d.request_id IN (x.id, 'sep-account:' || x.id))
+    AND NOT EXISTS (SELECT 1 FROM sep_settlements s WHERE s.execution_pk=x.id)
+    AND NOT EXISTS (SELECT 1 FROM sep_pending_settlements s WHERE s.execution_pk=x.id)
+    AND NOT EXISTS (SELECT 1 FROM sep_ledger l WHERE l.enterprise_pk=x.enterprise_pk AND l.execution_id=x.execution_id)
+FROM sep_executions x WHERE x.id=$1`, id).Scan(&eligible)
+	return eligible, err
+}
+
 func sepHasFeeEvidence(e *SEPExecution, cmd *UsageBillingCommand, log *UsageLog) bool {
 	if e.Price == nil || e.Price.Price.Mode != BillingModeToken {
 		return true
@@ -444,19 +495,14 @@ func sepHasFeeEvidence(e *SEPExecution, cmd *UsageBillingCommand, log *UsageLog)
 }
 
 func (s *SEPService) Billing(ctx context.Context, integration, executionID string) (map[string]any, error) {
-	s.refreshVideoBilling(ctx, integration, executionID)
-	if _, err := s.db.ExecContext(ctx, `UPDATE sep_executions SET execution_status='unknown',fee_status='reconciling',resource_version=resource_version+1 WHERE integration_id=$1 AND execution_id=$2 AND fee_status='pending' AND execution_status IN ('received','running','unknown') AND updated_at<NOW()-INTERVAL '10 minutes'`, integration, executionID); err != nil {
-		return nil, err
-	}
 	var id, enterprise, kind, model, state, fee, rate string
 	var version int64
 	var priceData, usage, receipt []byte
 	var gross, bill, provider, task sql.NullString
 	var billVersion sql.NullInt64
-	var finalized sql.NullTime
-	var updated time.Time
+	var finalized, pollAfter, pollLease sql.NullTime
 	var origin, billingError string
-	err := s.db.QueryRowContext(ctx, `SELECT x.id,e.enterprise_id,x.kind,x.model,x.execution_status,x.fee_status,x.resource_version,x.exchange_rate::text,x.price_snapshot,x.usage,x.gross_cny::text,x.bill_id,x.bill_version,x.provider_request_id,x.task_id,x.finalized_at,x.updated_at,s.receipt,x.billing_origin,x.billing_error FROM sep_executions x JOIN sep_enterprises e ON e.id=x.enterprise_pk LEFT JOIN sep_settlements s ON s.execution_pk=x.id WHERE x.integration_id=$1 AND x.execution_id=$2`, integration, executionID).Scan(&id, &enterprise, &kind, &model, &state, &fee, &version, &rate, &priceData, &usage, &gross, &bill, &billVersion, &provider, &task, &finalized, &updated, &receipt, &origin, &billingError)
+	err := s.db.QueryRowContext(ctx, `SELECT x.id,e.enterprise_id,x.kind,x.model,x.execution_status,x.fee_status,x.resource_version,x.exchange_rate::text,x.price_snapshot,x.usage,x.gross_cny::text,x.bill_id,x.bill_version,x.provider_request_id,x.task_id,x.finalized_at,s.receipt,x.billing_origin,x.billing_error,x.video_poll_after,x.video_poll_lease_until FROM sep_executions x JOIN sep_enterprises e ON e.id=x.enterprise_pk LEFT JOIN sep_settlements s ON s.execution_pk=x.id WHERE x.integration_id=$1 AND x.execution_id=$2`, integration, executionID).Scan(&id, &enterprise, &kind, &model, &state, &fee, &version, &rate, &priceData, &usage, &gross, &bill, &billVersion, &provider, &task, &finalized, &receipt, &origin, &billingError, &pollAfter, &pollLease)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, sepMissing()
 	}
@@ -476,7 +522,7 @@ func (s *SEPService) Billing(ctx context.Context, integration, executionID strin
 		_ = json.Unmarshal(receipt, &rec)
 	}
 	var amount any
-	if gross.Valid {
+	if fee == "final" && gross.Valid {
 		amount = gross.String
 	}
 	var at any
@@ -487,7 +533,19 @@ func (s *SEPService) Billing(ctx context.Context, integration, executionID strin
 	if rec != nil {
 		settlementStatus = "committed"
 	}
-	return map[string]any{"contract_version": 1, "enterprise_id": enterprise, "execution_id": executionID, "kind": kind, "model_id": model, "compute_request_id": id, "provider_request_id": provider.String, "task_id": task.String, "execution_status": state, "fee_status": fee, "resource_version": strconv.FormatInt(version, 10), "bill_id": bill.String, "bill_version": billVersion.Int64, "price_version": p.String(), "currency": "CNY", "gross_cny": amount, "exchange_rate": rate, "usage": u, "settlement_status": settlementStatus, "settlement_receipt": rec, "finalized_at": at, "billing_origin": origin, "billing_error": billingError}, nil
+	out := map[string]any{"contract_version": 1, "enterprise_id": enterprise, "execution_id": executionID, "kind": kind, "model_id": model, "compute_request_id": id, "provider_request_id": provider.String, "task_id": task.String, "execution_status": state, "fee_status": fee, "resource_version": strconv.FormatInt(version, 10), "bill_id": bill.String, "bill_version": billVersion.Int64, "price_version": p.String(), "currency": "CNY", "gross_cny": amount, "exchange_rate": rate, "usage": u, "settlement_status": settlementStatus, "settlement_receipt": rec, "finalized_at": at, "billing_origin": origin, "billing_error": billingError}
+	if fee != "final" {
+		now := time.Now()
+		wait := videoPollWaitMS(pollAfter.Time, now)
+		if wait < sepBillingPollDefault.Milliseconds() {
+			wait = sepBillingPollDefault.Milliseconds()
+		}
+		out["next_poll_after_ms"] = wait
+		if kind == "video" && task.String != "" && !pollAfter.Time.After(now) && !pollLease.Time.After(now) {
+			s.scheduleVideoBillingRefresh(id, integration, executionID)
+		}
+	}
+	return out, nil
 }
 func (s *SEPService) RecordExecutionProvider(ctx context.Context, key *APIKey, provider, task string) error {
 	if key == nil || key.SEP == nil || key.SEP.ComputeRequestID == "" {

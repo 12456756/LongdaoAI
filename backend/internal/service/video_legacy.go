@@ -85,6 +85,8 @@ type legacyVideoTask struct {
 	VideoURL          string          `json:"video_url"`
 	RawError          json.RawMessage `json:"-"`
 	UpstreamRequestID string          `json:"-"`
+	RetryAfter        string          `json:"-"`
+	HappyWanUsage     *happyWanUsage  `json:"-"`
 	Error             *struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
@@ -177,8 +179,11 @@ func legacyVideoURL(base, task string) (string, error) {
 	return u.String(), nil
 }
 
-func legacyFields(request *OpenAIVideoRequest) (map[string]string, error) {
+func legacyFields(request *OpenAIVideoRequest, protocols ...string) (map[string]string, error) {
 	allowed := map[string]bool{"model": true, "prompt": true, "seconds": true, "resolution": true, "aspect_ratio": true, "generate_audio": true, "size": true, "output_format": true}
+	if len(protocols) != 0 && protocols[0] == VideoProtocolHappyWan {
+		allowed["duration"] = true
+	}
 	fields := make(map[string]string)
 	var ignored []string
 	defer func() {
@@ -540,6 +545,7 @@ func (s *OpenAIGatewayService) legacyRequestMethod(ctx context.Context, account 
 	}
 	if result != nil {
 		result.UpstreamRequestID = errordetail.RequestID(resp.Header)
+		result.RetryAfter = resp.Header.Get("Retry-After")
 	}
 	return result, decodeErr
 }
@@ -624,11 +630,15 @@ func (s *OpenAIGatewayService) queryLegacyVideo(ctx context.Context, account *Ac
 }
 
 func (s *OpenAIGatewayService) observeLegacyVideo(ctx context.Context, account *Account, key *APIKey, id string, cancel bool) (*legacyVideoTask, *VideoTaskMetadata, error) {
+	return s.observeManagedVideo(ctx, account, key, id, cancel, VideoProtocolLegacy)
+}
+
+func (s *OpenAIGatewayService) observeManagedVideo(ctx context.Context, account *Account, key *APIKey, id string, cancel bool, protocol string) (*legacyVideoTask, *VideoTaskMetadata, error) {
 	meta, err := s.videoTaskMetadata(ctx, key, id)
 	if err != nil {
 		return nil, nil, videoCause(503, "video_task_metadata_unavailable", "Read video task association from Redis", err)
 	}
-	if meta.AccountID != account.ID || meta.Protocol != VideoProtocolLegacy {
+	if meta.AccountID != account.ID || meta.Protocol != protocol {
 		return nil, nil, videoError(502, "video_protocol_error", "Video task association mismatch")
 	}
 	if cancel && meta.LastStatus == "cancelled" {
@@ -638,7 +648,12 @@ func (s *OpenAIGatewayService) observeLegacyVideo(ctx context.Context, account *
 	if cancel {
 		method = http.MethodPut
 	}
-	task, err := s.legacyRequestMethod(ctx, account, id, nil, "", method)
+	var task *legacyVideoTask
+	if protocol == VideoProtocolHappyWan {
+		task, err = s.happyWanRequest(ctx, account, meta.UpstreamModel, id, nil, cancel)
+	} else {
+		task, err = s.legacyRequestMethod(ctx, account, id, nil, "", method)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -658,7 +673,7 @@ func (s *OpenAIGatewayService) observeLegacyVideo(ctx context.Context, account *
 	if err != nil {
 		return nil, nil, videoCause(503, "video_task_metadata_unavailable", "Write video task status to Redis", err)
 	}
-	if key.SEP != nil && meta.Billing == nil {
+	if key.SEP != nil && meta.Billing == nil && protocol == VideoProtocolLegacy {
 		if err = key.SEP.Service.ObserveVideo(ctx, key, id, sepJSON(map[string]any{"status": meta.LastStatus})); err != nil {
 			slog.Warn("video_legacy.sep_observation_failed", "task_id", id, "reason", safeVideoError(err))
 		}
@@ -672,18 +687,32 @@ func (s *OpenAIGatewayService) observeLegacyVideo(ctx context.Context, account *
 	return task, meta, nil
 }
 
-func (s *OpenAIGatewayService) forwardLegacyVideo(ctx context.Context, c *gin.Context, account *Account, key *APIKey, request *OpenAIVideoRequest, taskID string, content bool, mappedModel string) (result *OpenAIForwardResult, err error) {
+func (s *OpenAIGatewayService) forwardLegacyVideo(ctx context.Context, c *gin.Context, account *Account, key *APIKey, request *OpenAIVideoRequest, taskID string, content bool, mappedModel string) (*OpenAIForwardResult, error) {
+	return s.forwardManagedVideo(ctx, c, account, key, request, taskID, content, mappedModel, VideoProtocolLegacy)
+}
+
+func (s *OpenAIGatewayService) forwardManagedVideo(ctx context.Context, c *gin.Context, account *Account, key *APIKey, request *OpenAIVideoRequest, taskID string, content bool, mappedModel, protocol string) (result *OpenAIForwardResult, err error) {
 	defer func() {
 		if err != nil && !c.Writer.Written() {
 			writeVideoError(c, err)
 		}
 	}()
-	SetActualOpenAIUpstreamEndpoint(c, "/v1/video/tasks")
+	endpoint := "/v1/video/tasks"
+	if protocol == VideoProtocolHappyWan {
+		endpoint = happyWanCreatePath
+		if request == nil {
+			endpoint = happyWanTasksPath
+		}
+	}
+	SetActualOpenAIUpstreamEndpoint(c, endpoint)
 	if request == nil {
 		if content {
-			return nil, s.downloadLegacyVideo(ctx, c, account, key, taskID)
+			return nil, s.downloadManagedVideo(ctx, c, account, key, taskID, protocol)
 		}
-		task, meta, e := s.observeLegacyVideo(ctx, account, key, taskID, c.Request.Method == http.MethodPut)
+		if protocol == VideoProtocolHappyWan {
+			s.SetVideoTaskContract(ctx, c, key, taskID)
+		}
+		task, meta, e := s.observeManagedVideo(ctx, account, key, taskID, c.Request.Method == http.MethodPut, protocol)
 		if e != nil {
 			return nil, e
 		}
@@ -695,7 +724,13 @@ func (s *OpenAIGatewayService) forwardLegacyVideo(ctx context.Context, c *gin.Co
 			slog.Warn("video_legacy.status_conflict", "task_id", taskID, "recorded_status", meta.LastStatus, "upstream_status", observed)
 		}
 		s.contractFromTask(ctx, c, key, meta, source)
-		contractFor(c).Billing = s.finishVideoBilling(ctx, key, account, meta, videoQuotaUpdater(ctx))
+		contractFor(c).Billing = s.finishManagedVideoBilling(ctx, key, account, meta, task, videoQuotaUpdater(ctx))
+		if c.Request.Method == http.MethodGet && task != nil && !videoPollRetryAt(task.RetryAfter, time.Now()).IsZero() {
+			c.Header("Retry-After", task.RetryAfter)
+		}
+		if protocol == VideoProtocolHappyWan && meta.LastStatus != "completed" && meta.LastStatus != "failed" && meta.LastStatus != "cancelled" {
+			setHappyWanPollHint(c)
+		}
 		writeVideoJSON(c, 200, normalizedVideoTask{Object: "video", ID: taskID, Model: meta.RequestedModel, Status: meta.LastStatus, Error: meta.TaskError})
 		return nil, nil
 	}
@@ -704,7 +739,7 @@ func (s *OpenAIGatewayService) forwardLegacyVideo(ctx context.Context, c *gin.Co
 		return nil, e
 	}
 	upstreamModel := resolveOpenAIForwardModel(account, request.Model, mappedModel)
-	params, images, e := s.legacyParams(request, upstreamModel, c.GetHeader("X-Video-Operation"))
+	params, images, e := s.managedVideoParams(request, upstreamModel, c.GetHeader("X-Video-Operation"), protocol)
 	if e != nil {
 		return nil, e
 	}
@@ -712,12 +747,15 @@ func (s *OpenAIGatewayService) forwardLegacyVideo(ctx context.Context, c *gin.Co
 	if e != nil {
 		return nil, videoCause(503, "video_pricing_unavailable", "Freeze video billing quote", e)
 	}
+	if protocol == VideoProtocolHappyWan && billing != nil && billing.Mode != BillingModeVideo {
+		return nil, videoError(503, "video_pricing_unavailable", "HappyWan requires a configured per-second video tariff")
+	}
 	requestID := contractFor(c).RequestID
 	if requestID == "" {
 		requestID = strings.TrimPrefix(resolveUsageBillingRequestID(ctx, ""), "client:")
 		contractFor(c).RequestID = requestID
 	}
-	submission := &videoSubmission{SchemaVersion: 1, SemanticSHA256: legacyVideoSemanticHash(request.Model, upstreamModel, params, images), AccountID: account.ID, Protocol: VideoProtocolLegacy, State: "preparing", BillingRequestID: "client:" + requestID, ExpiresAt: time.Now().Unix() + 604800, RequestID: requestID, APIKeyID: key.ID, GroupID: derefGroupID(key.GroupID), UpstreamModel: upstreamModel, Billing: billing}
+	submission := &videoSubmission{SchemaVersion: 1, SemanticSHA256: legacyVideoSemanticHash(request.Model, upstreamModel, params, images), AccountID: account.ID, Protocol: protocol, State: "preparing", BillingRequestID: "client:" + requestID, ExpiresAt: time.Now().Unix() + 604800, RequestID: requestID, APIKeyID: key.ID, GroupID: derefGroupID(key.GroupID), UpstreamModel: upstreamModel, Billing: billing}
 	idem := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
 	if idem == "" {
 		idem = requestID
@@ -778,7 +816,7 @@ func (s *OpenAIGatewayService) forwardLegacyVideo(ctx context.Context, c *gin.Co
 		v.RequestID = requestID
 		v.SubmissionStatus = submission.State
 		v.SubmissionRetry = submission.Retry
-		if videoSubmissionClosed(submission) {
+		if videoSubmissionClosed(submission) || (protocol == VideoProtocolHappyWan && submission.State == "unknown" && submission.Task == nil) {
 			v.Billing = s.closedVideoSubmissionBilling(ctx, key, submission)
 		} else {
 			v.Billing = s.VideoRequestBillingStatus(ctx, key, requestID)
@@ -833,40 +871,63 @@ func (s *OpenAIGatewayService) forwardLegacyVideo(ctx context.Context, c *gin.Co
 		params["content"] = items
 	}
 	body, e := json.Marshal(map[string]any{"model_id": upstreamModel, "params": params})
+	if protocol == VideoProtocolHappyWan {
+		body, e = happyWanBody(upstreamModel, params)
+	}
 	if e != nil {
 		return nil, e
 	}
 	if len(body) > 65536 {
-		return nil, videoError(413, "invalid_request_error", fmt.Sprintf("Legacy video JSON size %d bytes exceeds limit 65536 bytes", len(body)))
+		return nil, videoError(413, "invalid_request_error", fmt.Sprintf("Upstream video JSON size %d bytes exceeds limit 65536 bytes", len(body)))
 	}
 	submission.State = "dispatching"
-	submission.Retry = &VideoSubmissionRetry{MaxAttempts: videoSubmissionMaxAttempts}
-	submission.DispatchDeadline = time.Now().Add(videoSubmissionTimeout + 10*time.Second).Unix()
+	if protocol == VideoProtocolHappyWan {
+		submission.DispatchDeadline = time.Now().Add(videoSubmissionAttemptTimeout + 10*time.Second).Unix()
+	} else {
+		submission.Retry = &VideoSubmissionRetry{MaxAttempts: videoSubmissionMaxAttempts}
+		submission.DispatchDeadline = time.Now().Add(videoSubmissionTimeout + 10*time.Second).Unix()
+	}
 	if e = saveSubmission(); e != nil {
 		submission.State = "preparing"
 		return nil, videoError(503, "video_submission_unavailable", "Mark video submission as dispatching in Redis: "+e.Error())
 	}
 	dispatched = true
-	task, e := s.createLegacyVideoWithRetry(ctx, account, body, upstreamIdem, submission, saveSubmission)
+	var task *legacyVideoTask
+	if protocol == VideoProtocolHappyWan {
+		MarkMediaDispatched(c)
+		attempt, cancel := context.WithTimeout(context.WithoutCancel(ctx), videoSubmissionAttemptTimeout)
+		task, e = s.happyWanRequest(attempt, account, upstreamModel, "", body, false)
+		cancel()
+	} else {
+		task, e = s.createLegacyVideoWithRetry(ctx, account, body, upstreamIdem, submission, saveSubmission)
+	}
 	contractFor(c).SubmissionRetry = submission.Retry
 	if e != nil {
 		submission.State = "failed"
 		var failure *videoProtocolError
-		if errors.As(e, &failure) && failure.rejected && !submission.Retry.Exhausted {
+		if protocol == VideoProtocolHappyWan {
+			submission.State = "unknown"
+		}
+		if errors.As(e, &failure) && failure.rejected && (submission.Retry == nil || !submission.Retry.Exhausted) {
 			submission.State = "rejected"
 		}
 		if failure != nil && failure.notDispatched {
 			submission.State = "not_submitted"
 		}
-		if task != nil && legacyTaskPattern.MatchString(task.ID) {
-			if failure == nil || (!failure.rejected && !failure.notDispatched) {
+		if task != nil && managedVideoTaskID(protocol, task.ID) {
+			if protocol == VideoProtocolHappyWan || failure == nil || (!failure.rejected && !failure.notDispatched) {
 				submission.State = "protocol_error"
 			}
 			now := time.Now().Unix()
-			submission.Task = &VideoTaskMetadata{SchemaVersion: 1, TaskID: task.ID, APIKeyID: key.ID, GroupID: derefGroupID(key.GroupID), AccountID: account.ID, Protocol: VideoProtocolLegacy, RequestedModel: request.Model, UpstreamModel: upstreamModel, BillingRequestID: submission.BillingRequestID, RequestID: requestID, SubmissionKey: submissionKey, BoundAt: now, ExpiresAt: submission.ExpiresAt, Billing: billing}
+			submission.Task = &VideoTaskMetadata{SchemaVersion: 1, TaskID: task.ID, APIKeyID: key.ID, GroupID: derefGroupID(key.GroupID), AccountID: account.ID, Protocol: protocol, RequestedModel: request.Model, UpstreamModel: upstreamModel, BillingRequestID: submission.BillingRequestID, RequestID: requestID, SubmissionKey: submissionKey, BoundAt: now, ExpiresAt: submission.ExpiresAt, Billing: billing}
 			submission.Task.SubmissionRetry = submission.Retry
 			submission.Task.SubmissionStatus = submission.State
-			_ = store.VideoBind(context.WithoutCancel(ctx), submission.Task)
+			bindCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_ = store.VideoBind(bindCtx, submission.Task)
+			if protocol == VideoProtocolHappyWan && key.SEP != nil {
+				_ = key.SEP.Service.RecordExecutionProvider(bindCtx, key, task.UpstreamRequestID, task.ID)
+			}
+			cancel()
 			id := task.ID
 			contractFor(c).TaskID = &id
 		}
@@ -876,7 +937,7 @@ func (s *OpenAIGatewayService) forwardLegacyVideo(ctx context.Context, c *gin.Co
 	if task.Model != upstreamModel {
 		submission.State = "protocol_error"
 		now := time.Now().Unix()
-		submission.Task = &VideoTaskMetadata{SchemaVersion: 1, TaskID: task.ID, APIKeyID: key.ID, GroupID: derefGroupID(key.GroupID), AccountID: account.ID, Protocol: VideoProtocolLegacy, RequestedModel: request.Model, UpstreamModel: upstreamModel, BillingRequestID: submission.BillingRequestID, RequestID: requestID, SubmissionKey: submissionKey, BoundAt: now, ExpiresAt: submission.ExpiresAt, Billing: billing}
+		submission.Task = &VideoTaskMetadata{SchemaVersion: 1, TaskID: task.ID, APIKeyID: key.ID, GroupID: derefGroupID(key.GroupID), AccountID: account.ID, Protocol: protocol, RequestedModel: request.Model, UpstreamModel: upstreamModel, BillingRequestID: submission.BillingRequestID, RequestID: requestID, SubmissionKey: submissionKey, BoundAt: now, ExpiresAt: submission.ExpiresAt, Billing: billing}
 		submission.Task.SubmissionRetry = submission.Retry
 		submission.Task.SubmissionStatus = submission.State
 		_ = store.VideoBind(context.WithoutCancel(ctx), submission.Task)
@@ -887,7 +948,7 @@ func (s *OpenAIGatewayService) forwardLegacyVideo(ctx context.Context, c *gin.Co
 	}
 	status, _ := legacyStatus(task)
 	now := time.Now().Unix()
-	meta := &VideoTaskMetadata{SchemaVersion: 1, TaskID: task.ID, APIKeyID: key.ID, GroupID: derefGroupID(key.GroupID), AccountID: account.ID, Protocol: VideoProtocolLegacy, RequestedModel: request.Model, UpstreamModel: upstreamModel, ReferenceAssetID: submission.ReferenceAssetID, ReferenceAssetIDs: submission.ReferenceAssetIDs, BillingRequestID: submission.BillingRequestID, LastStatus: status, BoundAt: now, ExpiresAt: submission.ExpiresAt, RequestID: requestID, SubmissionKey: submissionKey, ObservedAt: time.Now().UnixMilli(), Billing: billing}
+	meta := &VideoTaskMetadata{SchemaVersion: 1, TaskID: task.ID, APIKeyID: key.ID, GroupID: derefGroupID(key.GroupID), AccountID: account.ID, Protocol: protocol, RequestedModel: request.Model, UpstreamModel: upstreamModel, ReferenceAssetID: submission.ReferenceAssetID, ReferenceAssetIDs: submission.ReferenceAssetIDs, BillingRequestID: submission.BillingRequestID, LastStatus: status, BoundAt: now, ExpiresAt: submission.ExpiresAt, RequestID: requestID, SubmissionKey: submissionKey, ObservedAt: time.Now().UnixMilli(), Billing: billing}
 	meta.SubmissionRetry = submission.Retry
 	if status == "failed" {
 		meta.TaskError = legacyTaskFailure(task, account.GetOpenAIApiKey())
@@ -914,12 +975,19 @@ func (s *OpenAIGatewayService) forwardLegacyVideo(ctx context.Context, c *gin.Co
 		}
 	}
 	if key.SEP != nil {
-		if err = key.SEP.Service.RecordExecutionProvider(bindCtx, key, "", task.ID); err != nil {
+		provider := ""
+		if protocol == VideoProtocolHappyWan {
+			provider = task.UpstreamRequestID
+		}
+		if err = key.SEP.Service.RecordExecutionProvider(bindCtx, key, provider, task.ID); err != nil {
 			slog.Warn("video_legacy.sep_association_failed", "task_id", task.ID, "reason", safeVideoError(err))
 		}
 	}
 	s.contractFromTask(bindCtx, c, key, meta, "upstream")
-	contractFor(c).Billing = s.finishVideoBilling(bindCtx, key, account, meta, videoQuotaUpdater(ctx))
+	contractFor(c).Billing = s.finishManagedVideoBilling(bindCtx, key, account, meta, task, videoQuotaUpdater(ctx))
+	if protocol == VideoProtocolHappyWan && (status == "queued" || status == "in_progress") {
+		setHappyWanPollHint(c)
+	}
 	writeVideoJSON(c, 202, normalizedVideoTask{Object: "video", ID: task.ID, Model: request.Model, Status: status, Error: meta.TaskError})
 	return nil, nil
 }

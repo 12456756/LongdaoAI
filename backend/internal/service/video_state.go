@@ -11,6 +11,11 @@ import (
 
 const VideoProtocolOpenAI = "openai_videos"
 const VideoProtocolLegacy = "naoshengyun_legacy"
+const VideoProtocolHappyWan = "aliyun_happywan"
+
+func UsesManagedVideoReferences(protocol string) bool {
+	return protocol == VideoProtocolLegacy || protocol == VideoProtocolHappyWan
+}
 
 func (a *Account) VideoProtocol() string {
 	if v := a.GetCredential("video_protocol"); v != "" {
@@ -23,8 +28,8 @@ func ValidateVideoProtocolCredentials(credentials map[string]any) error {
 	if err := ValidateImageProtocolCredentials(credentials); err != nil {
 		return err
 	}
-	if v, exists := credentials["video_protocol"]; exists && v != VideoProtocolOpenAI && v != VideoProtocolLegacy {
-		return infraerrors.BadRequest("INVALID_VIDEO_PROTOCOL", "video_protocol must be openai_videos or naoshengyun_legacy")
+	if v, exists := credentials["video_protocol"]; exists && v != VideoProtocolOpenAI && v != VideoProtocolLegacy && v != VideoProtocolHappyWan {
+		return infraerrors.BadRequest("INVALID_VIDEO_PROTOCOL", "video_protocol must be openai_videos, naoshengyun_legacy or aliyun_happywan")
 	}
 	return nil
 }

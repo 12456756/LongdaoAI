@@ -93,6 +93,9 @@ func (s *OpenAIGatewayService) createLegacyVideoWithRetry(ctx context.Context, a
 }
 
 func videoSubmissionClosed(sub *videoSubmission) bool {
+	if sub.Protocol == VideoProtocolHappyWan && sub.Task != nil {
+		return false
+	}
 	return sub.State == "failed" || sub.State == "rejected" || sub.State == "not_submitted" || sub.State == "protocol_error"
 }
 
@@ -125,7 +128,7 @@ func (s *OpenAIGatewayService) closedVideoSubmissionBilling(ctx context.Context,
 }
 
 func (s *OpenAIGatewayService) closeInterruptedVideoSubmission(ctx context.Context, sub *videoSubmission, storageKey string, previous []byte) error {
-	if sub.Protocol != VideoProtocolLegacy || sub.Task != nil {
+	if !UsesManagedVideoReferences(sub.Protocol) || sub.Task != nil {
 		return nil
 	}
 	deadline := sub.DispatchDeadline
@@ -137,7 +140,14 @@ func (s *OpenAIGatewayService) closeInterruptedVideoSubmission(ctx context.Conte
 	if !interrupted && sub.State != "unknown" {
 		return nil
 	}
-	sub.State = "failed"
+	if sub.Protocol == VideoProtocolHappyWan {
+		if !interrupted {
+			return nil
+		}
+		sub.State = "unknown"
+	} else {
+		sub.State = "failed"
+	}
 	if sub.Failure == nil {
 		sub.Failure = videoError(504, "video_submission_interrupted", "Video submission did not finish before its deadline; closed without charging or resubmitting").(*videoProtocolError)
 	}

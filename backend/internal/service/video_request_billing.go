@@ -22,6 +22,7 @@ type VideoBillingSnapshot struct {
 	Model               string               `json:"model"`
 	Multiplier          float64              `json:"multiplier"`
 	Cost                CostBreakdown        `json:"cost"`
+	Mode                BillingMode          `json:"mode,omitempty"`
 	Mapping             ChannelMappingResult `json:"mapping"`
 	SubscriptionID      *int64               `json:"subscription_id,omitempty"`
 	PayloadHash         string               `json:"payload_hash"`
@@ -71,9 +72,9 @@ func (s *OpenAIGatewayService) videoBillingSnapshot(ctx context.Context, key *AP
 		if quote == nil || quote.cost == nil || quote.Amount == nil {
 			return nil, errors.New("Video request has no valid billing quote")
 		}
-		frozen = &FrozenVideoBilling{keyID: key.ID, userID: key.UserID, groupID: derefGroupID(key.GroupID), model: request.Model, multiplier: quote.Multiplier, cost: *quote.cost, mapping: quote.mapping}
+		frozen = &FrozenVideoBilling{keyID: key.ID, userID: key.UserID, groupID: derefGroupID(key.GroupID), model: request.Model, multiplier: quote.Multiplier, cost: *quote.cost, mapping: quote.mapping, mode: quote.Mode}
 	}
-	snap := &VideoBillingSnapshot{KeyID: key.ID, UserID: key.UserID, GroupID: derefGroupID(key.GroupID), Model: request.Model, Multiplier: frozen.multiplier, Cost: frozen.cost, Mapping: frozen.mapping, PayloadHash: input.RequestPayloadHash, Resolution: request.Resolution, Seconds: request.Seconds, Endpoint: input.InboundEndpoint}
+	snap := &VideoBillingSnapshot{KeyID: key.ID, UserID: key.UserID, GroupID: derefGroupID(key.GroupID), Model: request.Model, Multiplier: frozen.multiplier, Cost: frozen.cost, Mode: frozen.mode, Mapping: frozen.mapping, PayloadHash: input.RequestPayloadHash, Resolution: request.Resolution, Seconds: request.Seconds, Endpoint: input.InboundEndpoint}
 	if key.SEP != nil {
 		snap.SEPComputeRequestID = key.SEP.ComputeRequestID
 	}
@@ -151,6 +152,10 @@ func findVideoOutcome(ctx context.Context, repo VideoBillingOutcomeRepository, k
 }
 
 func (s *OpenAIGatewayService) finishVideoBilling(ctx context.Context, key *APIKey, account *Account, meta *VideoTaskMetadata, updater APIKeyQuotaUpdater) VideoBillingStatus {
+	return s.finishManagedVideoBilling(ctx, key, account, meta, nil, updater)
+}
+
+func (s *OpenAIGatewayService) finishManagedVideoBilling(ctx context.Context, key *APIKey, account *Account, meta *VideoTaskMetadata, task *legacyVideoTask, updater APIKeyQuotaUpdater) VideoBillingStatus {
 	if meta.Billing == nil {
 		return s.VideoRequestBillingStatus(ctx, key, strings.TrimPrefix(meta.BillingRequestID, "client:"))
 	}
@@ -196,6 +201,24 @@ func (s *OpenAIGatewayService) finishVideoBilling(ctx context.Context, key *APIK
 		return s.VideoRequestBillingStatus(ctx, key, meta.RequestID)
 	}
 	b := meta.Billing
+	cost, seconds, upstreamEndpoint := b.Cost, b.Seconds, "/v1/video/tasks"
+	if meta.Protocol == VideoProtocolHappyWan {
+		upstreamEndpoint = happyWanCreatePath
+		var evidence *happyWanUsage
+		if task != nil && task.Status == "succeeded" {
+			evidence = task.HappyWanUsage
+		}
+		var err error
+		cost, seconds, err = happyWanSettledCost(b, evidence)
+		if err != nil {
+			if key.SEP != nil {
+				if saveErr := key.SEP.Service.rememberVideoBillingProblem(ctx, key.SEP.ComputeRequestID, "completed", err); saveErr != nil {
+					err = errors.Join(err, saveErr)
+				}
+			}
+			return billingProblem(err)
+		}
+	}
 	if b.KeyID != key.ID || b.UserID != key.UserID || b.GroupID != derefGroupID(key.GroupID) || key.User == nil {
 		return billingProblem(errors.New("Video billing snapshot identity mismatch"))
 	}
@@ -212,10 +235,15 @@ func (s *OpenAIGatewayService) finishVideoBilling(ctx context.Context, key *APIK
 		group.SubscriptionType = SubscriptionTypeSubscription
 		subscription = &UserSubscription{ID: *b.SubscriptionID}
 	}
-	frozen := &FrozenVideoBilling{keyID: b.KeyID, userID: b.UserID, groupID: b.GroupID, model: b.Model, multiplier: b.Multiplier, cost: b.Cost, mapping: b.Mapping}
+	frozen := &FrozenVideoBilling{keyID: b.KeyID, userID: b.UserID, groupID: b.GroupID, model: b.Model, multiplier: b.Multiplier, cost: cost, mapping: b.Mapping}
 	billingCtx := SEPUsageContext(context.WithValue(ctx, ctxkey.ClientRequestID, strings.TrimPrefix(meta.BillingRequestID, "client:")), &billingKey)
-	err := s.RecordUsage(billingCtx, &OpenAIRecordUsageInput{DeferredVideo: true, APIKey: &billingKey, User: key.User, Account: account, Subscription: subscription, APIKeyService: updater, FrozenVideoBilling: frozen, RequestPayloadHash: b.PayloadHash, InboundEndpoint: b.Endpoint, UpstreamEndpoint: "/v1/video/tasks", QuotaPlatform: PlatformOpenAI, ChannelUsageFields: b.Mapping.ToUsageFields(b.Model, meta.UpstreamModel), Result: &OpenAIForwardResult{ResponseID: meta.TaskID, Model: b.Model, BillingModel: meta.UpstreamModel, UpstreamModel: meta.UpstreamModel, VideoCount: 1, VideoResolution: b.Resolution, VideoDurationSeconds: b.Seconds}})
+	err := s.RecordUsage(billingCtx, &OpenAIRecordUsageInput{DeferredVideo: true, APIKey: &billingKey, User: key.User, Account: account, Subscription: subscription, APIKeyService: updater, FrozenVideoBilling: frozen, RequestPayloadHash: b.PayloadHash, InboundEndpoint: b.Endpoint, UpstreamEndpoint: upstreamEndpoint, QuotaPlatform: PlatformOpenAI, ChannelUsageFields: b.Mapping.ToUsageFields(b.Model, meta.UpstreamModel), Result: &OpenAIForwardResult{ResponseID: meta.TaskID, Model: b.Model, BillingModel: meta.UpstreamModel, UpstreamModel: meta.UpstreamModel, VideoCount: 1, VideoResolution: b.Resolution, VideoDurationSeconds: seconds}})
 	if err != nil {
+		if meta.Protocol == VideoProtocolHappyWan && key.SEP != nil {
+			if saveErr := key.SEP.Service.rememberVideoBillingProblem(ctx, key.SEP.ComputeRequestID, "completed", err); saveErr != nil {
+				err = errors.Join(err, saveErr)
+			}
+		}
 		status := s.VideoRequestBillingStatus(ctx, key, meta.RequestID)
 		status.Error = map[string]any{"source": "platform", "code": "video_settlement_failed", "message": errordetail.Text(fmt.Sprint(err))}
 		return status

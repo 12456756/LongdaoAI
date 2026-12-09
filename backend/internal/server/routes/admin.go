@@ -26,6 +26,7 @@ func RegisterAdminRoutes(
 	if h.SEP != nil {
 		admin.GET("/sep/config", h.SEP.AdminConfig)
 		admin.PUT("/sep/config", h.SEP.AdminConfig)
+		admin.GET("/sep/billing-backlog", h.SEP.AdminBillingBacklog)
 		admin.GET("/sep/enterprises", h.SEP.AdminEnterprises)
 		admin.GET("/sep/enterprises/:enterpriseId", h.SEP.AdminEnterprise)
 		admin.PUT("/sep/enterprises/:enterpriseId", h.SEP.AdminEnterprise)

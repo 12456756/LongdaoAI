@@ -39,6 +39,11 @@ func TestSEPPendingWholeBillRecoveryAndImmutableIdentity(t *testing.T) {
 	require.Equal(t, 1, count)
 	require.NoError(t, db.QueryRow(`SELECT count(*) FROM sep_settlements`).Scan(&count))
 	require.Zero(t, count)
+	backlog, err := svc.BillingBacklog(t.Context(), "sep-test")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, backlog.SettlementPending.Count)
+	require.EqualValues(t, 1, backlog.InsufficientFunds.Count)
+	require.Zero(t, backlog.FeeUnconfirmed.Count)
 	changed := first
 	changed.SettlementID = "another-id"
 	_, err = svc.Settle(t.Context(), "sep-test", "pending-30", changed)
@@ -73,6 +78,10 @@ func TestSEPPendingWholeBillRecoveryAndImmutableIdentity(t *testing.T) {
 	require.Zero(t, count)
 	require.NoError(t, db.QueryRow(`SELECT count(*) FROM sep_ledger WHERE type='paid_consumption'`).Scan(&count))
 	require.Equal(t, 2, count)
+	backlog, err = svc.BillingBacklog(t.Context(), "sep-test")
+	require.NoError(t, err)
+	require.Zero(t, backlog.SettlementPending.Count)
+	require.Zero(t, backlog.InsufficientFunds.Count)
 }
 
 func TestSEPPendingConcurrentBillsCannotOverdrawAndRecoverOnce(t *testing.T) {

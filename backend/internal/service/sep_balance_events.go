@@ -144,10 +144,18 @@ func (s *SEPService) StartBalanceSync() {
 			defer close(s.syncDone)
 			ticker := time.NewTicker(5 * time.Second)
 			defer ticker.Stop()
+			staleTicker := time.NewTicker(time.Minute)
+			defer staleTicker.Stop()
 			for {
 				select {
 				case <-ctx.Done():
 					return
+				case <-staleTicker.C:
+					work, cancel := context.WithTimeout(ctx, 5*time.Second)
+					if err := s.markStaleBilling(work); err != nil {
+						slog.Error("sep stale billing update failed", "error", errordetail.Text(err.Error()))
+					}
+					cancel()
 				case <-ticker.C:
 					work, cancel := context.WithTimeout(ctx, 25*time.Second)
 					if err := s.retryPendingSettlements(work); err != nil {

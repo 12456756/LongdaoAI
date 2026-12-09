@@ -188,7 +188,7 @@ func (h *OpenAIGatewayHandler) Videos(c *gin.Context) {
 		}
 		for {
 			selection, _, err = h.gatewayService.SelectAccountWithSchedulerForCapability(ctx, apiKey.GroupID, "", "", requestModel, excluded, service.OpenAIUpstreamTransportHTTPSSE, service.OpenAIEndpointCapabilityVideos, false, false, false)
-			if err != nil || selection == nil || selection.Account == nil || excluded == nil || selection.Account.VideoProtocol() == service.VideoProtocolLegacy {
+			if err != nil || selection == nil || selection.Account == nil || excluded == nil || service.UsesManagedVideoReferences(selection.Account.VideoProtocol()) {
 				break
 			}
 			if selection.ReleaseFunc != nil {
@@ -222,19 +222,22 @@ func (h *OpenAIGatewayHandler) Videos(c *gin.Context) {
 	}
 	account := selection.Account
 	setOpsSelectedAccount(c, account.ID, account.Platform)
-	accountRelease, acquired := h.acquireResponsesAccountSlot(c, apiKey.GroupID, "", selection, false, &streamStarted, reqLog)
-	if !acquired {
-		return
-	}
-	if accountRelease != nil {
-		defer accountRelease()
+	sharedPoll := apiKey.SEP != nil && c.Request.Method == http.MethodGet && !content
+	if !sharedPoll {
+		accountRelease, acquired := h.acquireResponsesAccountSlot(c, apiKey.GroupID, "", selection, false, &streamStarted, reqLog)
+		if !acquired {
+			return
+		}
+		if accountRelease != nil {
+			defer accountRelease()
+		}
 	}
 	var frozenVideoBilling *service.FrozenVideoBilling
 	if create {
-		legacy := account.VideoProtocol() == service.VideoProtocolLegacy
+		managedReferences := service.UsesManagedVideoReferences(account.VideoProtocol())
 		var err error
-		if legacy {
-			err = request.ValidateVideoReferences(service.VideoProtocolLegacy, c.GetHeader("X-Video-Operation"))
+		if managedReferences {
+			err = request.ValidateVideoReferences(account.VideoProtocol(), c.GetHeader("X-Video-Operation"))
 		} else {
 			err = request.PrepareNativeVideoUpload()
 		}
@@ -256,7 +259,7 @@ func (h *OpenAIGatewayHandler) Videos(c *gin.Context) {
 			return !blocked
 		}
 		if h.contentModerationService != nil {
-			if legacy {
+			if managedReferences {
 				err = request.VisitModerationBodies(moderate)
 			} else {
 				moderate(request.ModerationBody())
@@ -289,7 +292,14 @@ func (h *OpenAIGatewayHandler) Videos(c *gin.Context) {
 	if h.errorPassthroughService != nil {
 		service.BindErrorPassthroughService(c, h.errorPassthroughService)
 	}
-	result, err := h.gatewayService.ForwardVideo(ctx, c, account, apiKey, request, taskID, content, channelMapping.MappedModel)
+	var result *service.OpenAIForwardResult
+	if sharedPoll {
+		result, err = h.gatewayService.ForwardSEPVideoQuery(ctx, c, account, apiKey, taskID, func() (func(), bool) {
+			return h.acquireResponsesAccountSlot(c, apiKey.GroupID, "", selection, false, &streamStarted, reqLog)
+		})
+	} else {
+		result, err = h.gatewayService.ForwardVideo(ctx, c, account, apiKey, request, taskID, content, channelMapping.MappedModel)
+	}
 	if err != nil {
 		reqLog.Warn("openai_videos.forward_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		if !c.Writer.Written() {

@@ -116,7 +116,7 @@ func (image *videoReferenceInput) validate(index int) error {
 }
 
 func (r *OpenAIVideoRequest) ValidateVideoReferences(protocol, operation string) error {
-	if protocol != VideoProtocolLegacy || r.legacyValidated {
+	if !UsesManagedVideoReferences(protocol) || r.legacyValidated {
 		return nil
 	}
 	if r.otherFiles != 0 || len(r.moderation.InputImageURLs) != 0 {
@@ -141,6 +141,12 @@ func (r *OpenAIVideoRequest) ValidateVideoReferences(protocol, operation string)
 	count := len(r.moderation.Uploads)
 	if r.bodyPath != "" {
 		count = r.spooledReferenceCount
+	}
+	if protocol == VideoProtocolHappyWan && operation == "" {
+		operation = VideoOperationText
+		if count > 0 {
+			operation = VideoOperationImage
+		}
 	}
 	switch operation {
 	case VideoOperationText:

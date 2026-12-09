@@ -24,16 +24,18 @@ import (
 )
 
 type SEPService struct {
-	upstreamUsage UsageBillingRepository
-	RefreshVideo  func(context.Context, *APIKey, string) error
-	db            *sql.DB
-	settings      *SettingService
-	groups        GroupRepository
-	keys          *APIKeyService
-	billing       *BillingService
-	syncCancel    context.CancelFunc
-	syncDone      chan struct{}
-	syncOnce      sync.Once
+	upstreamUsage  UsageBillingRepository
+	RefreshVideo   func(context.Context, *APIKey, string) error
+	db             *sql.DB
+	settings       *SettingService
+	groups         GroupRepository
+	keys           *APIKeyService
+	billing        *BillingService
+	syncCancel     context.CancelFunc
+	syncDone       chan struct{}
+	syncOnce       sync.Once
+	videoRefreshMu sync.Mutex
+	videoRefreshes map[string]struct{}
 }
 
 func NewSEPService(db *sql.DB, settings *SettingService, groups GroupRepository, keys *APIKeyService, billing *BillingService, upstreamUsage UsageBillingRepository) *SEPService {

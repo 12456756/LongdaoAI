@@ -481,6 +481,7 @@ export default {
         imageProtocolNaoshengyun: 'Naoshengyun GPT images (legacy)',
         videoProtocolNative: 'OpenAI Videos',
         videoProtocolLegacy: 'Naoshengyun legacy video tasks',
+        videoProtocolHappyWan: 'Alibaba Cloud Model Studio HappyWan',
         responsesStatusAutoSupported: 'Auto probe: Responses',
         responsesStatusAutoUnsupported: 'Auto probe: Chat Completions',
         responsesStatusAutoUnknown: 'Auto probe: unknown',

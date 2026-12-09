@@ -100,7 +100,13 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				defer func() {
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
-					sep.FinishGateway(ctx, apiKey, c.Writer.Status())
+					status := c.Writer.Status()
+					if apiKey.SEP.Kind == "chat" && status < http.StatusBadRequest {
+						if streamErr, ok := service.GetOpsStreamError(c); ok && streamErr.IntendedStatus >= http.StatusBadRequest {
+							status = streamErr.IntendedStatus
+						}
+					}
+					sep.FinishGateway(ctx, apiKey, status)
 				}()
 			}
 		}

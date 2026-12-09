@@ -38,6 +38,7 @@ type FrozenVideoBilling struct {
 	model                  string
 	multiplier             float64
 	cost                   CostBreakdown
+	mode                   BillingMode
 	mapping                ChannelMappingResult
 }
 
@@ -108,7 +109,7 @@ func (s *OpenAIGatewayService) PrepareVideoBilling(ctx context.Context, key *API
 		return nil, fmt.Errorf("Video pricing version no longer matches the current quote: %w", ErrVideoPricingChanged)
 	}
 	return &FrozenVideoBilling{keyID: key.ID, userID: key.UserID, groupID: *key.GroupID,
-		model: request.Model, multiplier: quote.Multiplier, cost: *quote.cost, mapping: quote.mapping, managedBase: quote.managedBase}, nil
+		model: request.Model, multiplier: quote.Multiplier, cost: *quote.cost, mapping: quote.mapping, managedBase: quote.managedBase, mode: quote.Mode}, nil
 }
 
 func (f *FrozenVideoBilling) recordCost(input *OpenAIRecordUsageInput) (*CostBreakdown, error) {

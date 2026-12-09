@@ -582,6 +582,7 @@ export default {
         imageProtocolNaoshengyun: '脑生云 GPT 图像生成（不带新）',
         videoProtocolNative: 'OpenAI Videos（现有协议）',
         videoProtocolLegacy: '脑生云（旧版视频任务）',
+        videoProtocolHappyWan: '阿里云百炼 HappyWan',
         responsesStatusAutoSupported: '自动探测：Responses',
         responsesStatusAutoUnsupported: '自动探测：Chat Completions',
         responsesStatusAutoUnknown: '自动探测：未探测',

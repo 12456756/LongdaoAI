@@ -247,6 +247,15 @@ func (h *SEPHandler) AdminEnterprises(c *gin.Context) {
 	v, e := h.svc.ListEnterprises(c.Request.Context(), 200)
 	h.send(c, v, e)
 }
+func (h *SEPHandler) AdminBillingBacklog(c *gin.Context) {
+	cfg, err := h.svc.Config(c.Request.Context())
+	if err != nil {
+		h.failure(c, err)
+		return
+	}
+	out, err := h.svc.BillingBacklog(c.Request.Context(), cfg.IntegrationID)
+	h.send(c, out, err)
+}
 func (h *SEPHandler) AdminEnterprise(c *gin.Context) {
 	cfg, e := h.svc.Config(c.Request.Context())
 	if e != nil {

@@ -48,6 +48,7 @@ type videoContract struct {
 	TaskError        map[string]any        `json:"task_error"`
 	Billing          VideoBillingStatus    `json:"billing"`
 	SubmissionRetry  *VideoSubmissionRetry `json:"submission_retry,omitempty"`
+	NextPollAfterMS  int64                 `json:"next_poll_after_ms,omitempty"`
 }
 
 func videoOperation(c *gin.Context) string {
@@ -283,7 +284,7 @@ func (s *OpenAIGatewayService) contractFromSubmission(ctx context.Context, c *gi
 	} else {
 		v.Billing = s.VideoRequestBillingStatus(ctx, key, sub.RequestID)
 	}
-	if videoSubmissionClosed(sub) {
+	if videoSubmissionClosed(sub) || (sub.Protocol == VideoProtocolHappyWan && sub.State == "unknown" && sub.Task == nil) {
 		v.Billing = s.closedVideoSubmissionBilling(ctx, key, sub)
 	}
 }
@@ -426,10 +427,7 @@ func (s *OpenAIGatewayService) ReplayVideoCreate(ctx context.Context, c *gin.Con
 	if upstreamModel == "" && sub.Task != nil {
 		upstreamModel = sub.Task.UpstreamModel
 	}
-	if err = request.ValidateVideoReferences(VideoProtocolLegacy, c.GetHeader("X-Video-Operation")); err != nil {
-		return false, err
-	}
-	params, images, err := s.legacyParams(request, upstreamModel, c.GetHeader("X-Video-Operation"))
+	params, images, err := s.managedVideoParams(request, upstreamModel, c.GetHeader("X-Video-Operation"), sub.Protocol)
 	if err != nil {
 		return false, err
 	}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +47,139 @@ func nativeSEPPoll(t *testing.T, svc *OpenAIGatewayService, key *APIKey, account
 	var out map[string]any
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
 	return out
+}
+
+func TestSEPVideoBillingAndStatusShareRefreshAcrossServices(t *testing.T) {
+	svc, s, key, account, _ := sepNativeVideoFixture(t, "sep")
+	var calls atomic.Int32
+	started, unblock := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		close(unblock)
+		waitSEPVideoRefresh(t, s)
+	})
+	svc.httpUpstream = videoTestUpstream{do: func(r *http.Request) (*http.Response, error) {
+		if calls.Add(1) != 1 {
+			return nil, errors.New("duplicate upstream poll")
+		}
+		close(started)
+		select {
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		case <-unblock:
+			return asyncResponse(200, `{"id":"video_native_billing","status":"queued"}`), nil
+		}
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	bill, err := s.Billing(ctx, "sep-test", "original")
+	require.NoError(t, err)
+	require.Equal(t, "pending", bill["fee_status"])
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("video refresh did not reach the upstream")
+	}
+	replica := &SEPService{db: s.db}
+	replicaExecution, replicaKey := *key.SEP, *key
+	replicaExecution.Service, replicaKey.SEP = replica, &replicaExecution
+	out := nativeSEPPoll(t, svc, &replicaKey, account)
+	require.Equal(t, "accepted", out["submission_status"])
+	require.Nil(t, out["status"])
+	require.Nil(t, out["is_final"])
+	require.Equal(t, float64(5000), out["next_poll_after_ms"])
+	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestSEPVideoPollHonorsUpstreamRetryAfter(t *testing.T) {
+	svc, s, key, account, repo := sepNativeVideoFixture(t, "sep")
+	var calls atomic.Int32
+	svc.httpUpstream = videoTestUpstream{do: func(*http.Request) (*http.Response, error) {
+		switch calls.Add(1) {
+		case 1:
+			return asyncResponse(200, `{"id":"video_native_billing","status":"queued"}`), nil
+		case 2:
+			response := asyncResponse(429, `{"error":{"message":"Provider queue throttled this video","code":"QueueBusy"}}`)
+			response.Header.Set("Retry-After", "60")
+			return response, nil
+		default:
+			return asyncResponse(200, `{"id":"video_native_billing","status":"failed"}`), nil
+		}
+	}}
+	require.Equal(t, "queued", nativeSEPPoll(t, svc, key, account)["status"])
+	c, w := videoTestContext("GET", "/v1/videos/"+sepNativeVideoTask, nil, "")
+	_, err := svc.ForwardVideo(t.Context(), c, account, key, nil, sepNativeVideoTask, false, "")
+	require.ErrorContains(t, err, "Provider queue throttled")
+	require.Equal(t, 429, w.Code)
+	require.Equal(t, "60", w.Header().Get("Retry-After"))
+	bill, err := s.Billing(t.Context(), "sep-test", "original")
+	require.NoError(t, err)
+	require.Equal(t, "reconciling", bill["fee_status"])
+	require.Nil(t, bill["gross_cny"])
+	require.Contains(t, bill["billing_error"], "Provider queue throttled")
+	require.Greater(t, bill["next_poll_after_ms"], int64(55000))
+	out := nativeSEPPoll(t, svc, key, account)
+	require.Equal(t, "queued", out["status"])
+	require.Equal(t, "cached", out["status_source"])
+	require.Greater(t, out["next_poll_after_ms"], float64(55000))
+	require.EqualValues(t, 2, calls.Load())
+	_, err = repo.db.Exec(`UPDATE sep_executions SET video_poll_after=NOW()-INTERVAL '1 second'`)
+	require.NoError(t, err)
+	require.Equal(t, "failed", nativeSEPPoll(t, svc, key, account)["status"])
+	bill, err = s.Billing(t.Context(), "sep-test", "original")
+	require.NoError(t, err)
+	require.Equal(t, "final", bill["fee_status"])
+	require.Equal(t, "0.000000", bill["gross_cny"])
+	require.NotContains(t, bill, "next_poll_after_ms")
+	require.EqualValues(t, 3, calls.Load())
+}
+
+func TestSEPChatMissingUsageStaysUnconfirmedWithReason(t *testing.T) {
+	svc, key, account, _ := newVideoContractFixture(t)
+	s, _ := sepMediaFixture(t, "chat", "sep", key, account)
+	key.SEP.Price.Price.Mode = BillingModeToken
+	_, err := s.FinalizeUsage(t.Context(), key.SEP, &UsageBillingCommand{
+		RequestID: key.SEP.ComputeRequestID, APIKeyID: key.ID, UserID: key.UserID,
+	}, nil)
+	require.ErrorContains(t, err, "USAGE_EVIDENCE_MISSING")
+	svc.httpUpstream = videoTestUpstream{do: func(*http.Request) (*http.Response, error) {
+		t.Error("chat bill query must not call the upstream")
+		return nil, errors.New("unexpected upstream call")
+	}}
+	s.RefreshVideo = svc.RefreshSEPVideo
+	bill, err := s.Billing(t.Context(), "sep-test", "original")
+	require.NoError(t, err)
+	require.Equal(t, "reconciling", bill["fee_status"])
+	require.Nil(t, bill["gross_cny"])
+	require.Contains(t, bill["billing_error"], "Token")
+	require.EqualValues(t, 5000, bill["next_poll_after_ms"])
+	backlog, err := s.BillingBacklog(t.Context(), "sep-test")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, backlog.FeeUnconfirmed.Count)
+	require.Zero(t, backlog.SettlementPending.Count)
+}
+
+func refreshedSEPVideoBill(t *testing.T, s *SEPService) map[string]any {
+	t.Helper()
+	bill, err := s.Billing(t.Context(), "sep-test", "original")
+	require.NoError(t, err)
+	require.NotEqual(t, "final", bill["fee_status"])
+	require.Nil(t, bill["gross_cny"])
+	require.Equal(t, int64(5000), bill["next_poll_after_ms"])
+	waitSEPVideoRefresh(t, s)
+	// Read without triggering another refresh so the same snapshot can be checked.
+	reader := &SEPService{db: s.db}
+	bill, err = reader.Billing(t.Context(), "sep-test", "original")
+	require.NoError(t, err)
+	return bill
+}
+
+func waitSEPVideoRefresh(t *testing.T, s *SEPService) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		s.videoRefreshMu.Lock()
+		defer s.videoRefreshMu.Unlock()
+		return len(s.videoRefreshes) == 0
+	}, 3*time.Second, 10*time.Millisecond)
 }
 
 func TestSEPNativeVideoFailureFinalizesZeroOnce(t *testing.T) {
@@ -141,11 +275,11 @@ func TestSEPNativeVideoBillingFailureCanRecheckWithoutResubmission(t *testing.T)
 	require.Contains(t, problem, "test_video_bill_unavailable")
 	_, err = repo.db.Exec(`ALTER TABLE sep_executions DROP CONSTRAINT test_video_bill_unavailable`)
 	require.NoError(t, err)
-	bill, err := s.Billing(t.Context(), "sep-test", "original")
-	require.NoError(t, err)
+	bill := refreshedSEPVideoBill(t, s)
 	require.Equal(t, "final", bill["fee_status"])
 	require.Equal(t, "0.000000", bill["gross_cny"])
 	require.Equal(t, "", bill["billing_error"])
+	require.NotContains(t, bill, "next_poll_after_ms")
 	require.Equal(t, 2, calls)
 	assertSEPMediaAmounts(t, s, repo.db, "compute", "failed")
 }
@@ -155,8 +289,7 @@ func TestSEPNativeVideoRefreshFailureRetainsTerminalStatusAndReason(t *testing.T
 	_, err := repo.db.Exec(`UPDATE sep_executions SET execution_status='failed',fee_status='reconciling'`)
 	require.NoError(t, err)
 	svc.httpUpstream = videoTestUpstream{do: func(*http.Request) (*http.Response, error) { return nil, io.ErrUnexpectedEOF }}
-	bill, err := s.Billing(t.Context(), "sep-test", "original")
-	require.NoError(t, err)
+	bill := refreshedSEPVideoBill(t, s)
 	require.Equal(t, "failed", bill["execution_status"])
 	require.Equal(t, "reconciling", bill["fee_status"])
 	require.Nil(t, bill["gross_cny"])
@@ -192,8 +325,7 @@ func TestSEPNativeVideoRefreshReasonRedactsCredentialOnly(t *testing.T) {
 	s.RefreshVideo = func(context.Context, *APIKey, string) error {
 		return errors.New("upstream query rejected: Authorization: Bearer sk-test-secret-1234567890; request trace trace-42")
 	}
-	bill, err := s.Billing(t.Context(), "sep-test", "original")
-	require.NoError(t, err)
+	bill := refreshedSEPVideoBill(t, s)
 	require.Contains(t, bill["billing_error"], "trace-42")
 	require.NotContains(t, bill["billing_error"], "sk-test-secret-1234567890")
 	var count int
@@ -215,8 +347,7 @@ func TestSEPNativeVideoSuccessUsesFrozenPriceAndClearsReconciliation(t *testing.
 		return asyncResponse(200, `{"id":"video_native_billing","status":"completed","seconds":4,"resolution":"720p","billing":{"status":"settled","actual_cost_usd":"999"}}`), nil
 	}}
 	key.Group.RateMultiplier = 99
-	bill, err := s.Billing(t.Context(), "sep-test", "original")
-	require.NoError(t, err)
+	bill := refreshedSEPVideoBill(t, s)
 	require.Equal(t, "final", bill["fee_status"])
 	require.Equal(t, "0.858000", bill["gross_cny"])
 	require.Equal(t, "", bill["billing_error"])

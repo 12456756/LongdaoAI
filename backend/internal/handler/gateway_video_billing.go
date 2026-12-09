@@ -115,6 +115,17 @@ func (h *GatewayHandler) VideoPricing(c *gin.Context) {
 		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", localDiagnosticMessage("Read or version video quote", err, "Quote is missing or its multiplier is invalid"))
 		return
 	}
+	if service.IsHappyWanModel(request.Model) || service.IsHappyWanModel(quote.MappedModel()) {
+		if err := service.ValidateHappyWanSpec(request.DurationSeconds, request.Resolution); err != nil {
+			status, code, message := service.VideoRequestErrorDetails(err)
+			h.errorResponse(c, status, code, message)
+			return
+		}
+		if quote.Mode != service.BillingModeVideo {
+			h.errorResponse(c, 503, "video_pricing_unavailable", "HappyWan requires a configured per-second video tariff")
+			return
+		}
+	}
 	if request.Operation == service.VideoOperationVideo && !service.ValidSeedanceReferenceDuration(quote.MappedModel(), request.DurationSeconds) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Seedance 2.0 reference-video duration must be -1 or 4 to 15 seconds")
 		return

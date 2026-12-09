@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"sync/atomic"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -170,6 +171,8 @@ type SEPExecution struct {
 	DirectBilling         bool            `json:"-"`
 	ReplayOnly            bool            `json:"-"`
 	MediaRejectionScope   string          `json:"-"`
+	chatRejected          bool
+	chatUntrackedDispatch *atomic.Bool
 }
 type sepContextKey struct{}
 

@@ -310,6 +310,13 @@ func buildOpenAIVideoURL(base, taskID string, content bool) string {
 // ForwardVideo forwards the native video protocol without chat/responses conversion.
 // A nil request retrieves an existing task or streams its content.
 func (s *OpenAIGatewayService) ForwardVideo(ctx context.Context, c *gin.Context, account *Account, apiKey *APIKey, request *OpenAIVideoRequest, taskID string, content bool, mappedModel string) (*OpenAIForwardResult, error) {
+	if request == nil && !content && c.Request.Method == http.MethodGet && apiKey != nil && apiKey.SEP != nil && account != nil {
+		return s.ForwardSEPVideoQuery(ctx, c, account, apiKey, taskID, nil)
+	}
+	return s.forwardVideo(ctx, c, account, apiKey, request, taskID, content, mappedModel)
+}
+
+func (s *OpenAIGatewayService) forwardVideo(ctx context.Context, c *gin.Context, account *Account, apiKey *APIKey, request *OpenAIVideoRequest, taskID string, content bool, mappedModel string) (*OpenAIForwardResult, error) {
 	start := time.Now()
 	if account == nil || !account.IsOpenAI() || account.Type != AccountTypeAPIKey {
 		return nil, errors.New("video requests require an OpenAI API key account")
@@ -329,12 +336,15 @@ func (s *OpenAIGatewayService) ForwardVideo(ctx context.Context, c *gin.Context,
 			if _, available := s.cache.(VideoStateStore); available {
 				return nil, metaErr
 			}
-		} else if protocol == VideoProtocolLegacy || strings.HasPrefix(taskID, "mtask_") {
+		} else if UsesManagedVideoReferences(protocol) || strings.HasPrefix(taskID, "mtask_") {
+			if protocol == VideoProtocolHappyWan {
+				return nil, videoError(410, "video_task_association_expired", "HappyWan task association is missing or expired")
+			}
 			return nil, errors.New("video task metadata is missing")
 		}
 	}
-	if protocol == VideoProtocolLegacy {
-		return s.forwardLegacyVideo(ctx, c, account, apiKey, request, taskID, content, mappedModel)
+	if UsesManagedVideoReferences(protocol) {
+		return s.forwardManagedVideo(ctx, c, account, apiKey, request, taskID, content, mappedModel, protocol)
 	}
 	if protocol != VideoProtocolOpenAI {
 		return nil, errors.New("unsupported video protocol")
@@ -436,11 +446,16 @@ func (s *OpenAIGatewayService) ForwardVideo(ctx context.Context, c *gin.Context,
 		setOpsUpstreamError(c, resp.StatusCode, extractUpstreamErrorMessage(responseBody), string(responseBody))
 		UseUpstreamError(c)
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		if request == nil && !content {
+			if retry := resp.Header.Get("Retry-After"); !videoPollRetryAt(retry, time.Now()).IsZero() {
+				c.Header("Retry-After", retry)
+			}
+		}
 		if request != nil {
 			contractFor(c).SubmissionStatus = "rejected"
 		}
 		WriteVideoFailure(c, &videoProtocolError{status: resp.StatusCode, code: "video_upstream_error", message: errordetail.Message(responseBody), diagnostic: map[string]any(GatewayErrorFields(c, "video_upstream_error", errordetail.Message(responseBody)))})
-		return nil, fmt.Errorf("video upstream returned status %d", resp.StatusCode)
+		return nil, fmt.Errorf("video upstream returned status %d: %s", resp.StatusCode, errordetail.Message(responseBody))
 	}
 	if content {
 		for _, name := range []string{"Content-Type", "Content-Length", "Content-Disposition", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified", "Cache-Control"} {
@@ -556,11 +571,19 @@ func (s *OpenAIGatewayService) ForwardVideo(ctx context.Context, c *gin.Context,
 			payload["error"] = errordetail.Value(payload["error"])
 			v.TaskError, _ = payload["error"].(map[string]any)
 		}
+		if request == nil && apiKey != nil && apiKey.SEP != nil {
+			s.rememberNativeVideoStatus(ctx, c, apiKey, account, taskID, value, observed)
+		}
 	}
 	// Provider payloads cannot override relay-owned task identity or billing.
 	encodedContract, _ := json.Marshal(contractFor(c))
 	_ = json.Unmarshal(encodedContract, &payload)
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	if request == nil {
+		if retry := resp.Header.Get("Retry-After"); !videoPollRetryAt(retry, time.Now()).IsZero() {
+			c.Header("Retry-After", retry)
+		}
+	}
 	WriteMediaJSON(c, resp.StatusCode, payload)
 	return result, nil
 }

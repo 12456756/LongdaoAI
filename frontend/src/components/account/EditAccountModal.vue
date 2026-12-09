@@ -2840,7 +2840,8 @@ const openAIImageProtocolOptions = computed(() => [
 ])
 const openAIVideoProtocolOptions = computed(() => [
   { value: 'openai_videos', label: t('admin.accounts.openai.videoProtocolNative') },
-  { value: 'naoshengyun_legacy', label: t('admin.accounts.openai.videoProtocolLegacy') }
+  { value: 'naoshengyun_legacy', label: t('admin.accounts.openai.videoProtocolLegacy') },
+  { value: 'aliyun_happywan', label: t('admin.accounts.openai.videoProtocolHappyWan') }
 ])
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
@@ -3301,7 +3302,8 @@ const syncFormFromAccount = (newAccount: Account | null) => {
       : ''
     openAICompactMode.value = (extra?.openai_compact_mode as OpenAICompactMode) || 'auto'
     if (newAccount.type === 'apikey') {
-      openAIVideoProtocol.value = newAccount.credentials?.video_protocol === 'naoshengyun_legacy' ? 'naoshengyun_legacy' : 'openai_videos'
+      const videoProtocol = newAccount.credentials?.video_protocol
+      openAIVideoProtocol.value = videoProtocol === 'naoshengyun_legacy' || videoProtocol === 'aliyun_happywan' ? videoProtocol : 'openai_videos'
       openAIImageProtocol.value = newAccount.credentials?.image_protocol === 'naoshengyun_gpt_async' ? 'naoshengyun_gpt_async' : 'background_sync'
       openAIResponsesMode.value = normalizeOpenAIResponsesMode(extra?.openai_responses_mode)
       openAIEndpointCapabilities.value = readOpenAIEndpointCapabilities(

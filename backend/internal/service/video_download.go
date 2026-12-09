@@ -116,6 +116,10 @@ func (r *videoIdleReader) Read(p []byte) (int, error) {
 }
 
 func (s *OpenAIGatewayService) downloadLegacyVideo(ctx context.Context, c *gin.Context, account *Account, key *APIKey, id string) error {
+	return s.downloadManagedVideo(ctx, c, account, key, id, VideoProtocolLegacy)
+}
+
+func (s *OpenAIGatewayService) downloadManagedVideo(ctx context.Context, c *gin.Context, account *Account, key *APIKey, id, protocol string) error {
 	seconds := s.cfg.VideoLegacy.DownloadTimeoutSeconds
 	idle := s.cfg.VideoLegacy.DownloadIdleSeconds
 	if seconds < 1 || seconds >= 180 || idle < 1 {
@@ -132,12 +136,15 @@ func (s *OpenAIGatewayService) downloadLegacyVideo(ctx context.Context, c *gin.C
 	client, closeClient := s.legacyDownloadClient()
 	defer closeClient()
 	for attempt := 0; attempt < 2; attempt++ {
-		task, meta, err := s.queryLegacyVideo(ctx, account, key, id)
+		if protocol == VideoProtocolHappyWan {
+			s.SetVideoTaskContract(ctx, c, key, id)
+		}
+		task, meta, err := s.observeManagedVideo(ctx, account, key, id, false, protocol)
 		if err != nil {
 			return err
 		}
 		s.contractFromTask(ctx, c, key, meta, "upstream")
-		contractFor(c).Billing = s.finishVideoBilling(ctx, key, account, meta, videoQuotaUpdater(ctx))
+		contractFor(c).Billing = s.finishManagedVideoBilling(ctx, key, account, meta, task, videoQuotaUpdater(ctx))
 		c.Header("X-Video-Billing-Status", contractFor(c).Billing.Status)
 		if task.Status != "succeeded" || meta.LastStatus != "completed" {
 			if task.Status == "failed" {
@@ -178,7 +185,11 @@ func (s *OpenAIGatewayService) downloadLegacyVideo(ctx context.Context, c *gin.C
 		if resp.StatusCode != 200 {
 			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 65536))
 			resp.Body.Close()
-			failure := videoUpstreamError(502, "video_download_error", resp.StatusCode, resp.Header, body)
+			code := "video_download_error"
+			if protocol == VideoProtocolHappyWan && (resp.StatusCode == 403 || resp.StatusCode == 404) {
+				code = "video_output_unavailable"
+			}
+			failure := videoUpstreamError(502, code, resp.StatusCode, resp.Header, body)
 			if readErr != nil {
 				failure.(*videoProtocolError).cause = readErr
 				failure.(*videoProtocolError).diagnostic["body_read_error"] = safeVideoError(readErr)

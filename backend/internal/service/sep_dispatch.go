@@ -36,7 +36,7 @@ func ClaimSEPUpstreamDispatch(req *http.Request, accountID int64) error {
 	}
 	path := strings.TrimRight(req.URL.Path, "/")
 	generation := false
-	for _, suffix := range []string{"/chat/completions", "/responses", "/messages", "/images/generations", "/images/edits", "/images/generations/async", "/images/edits/async", "/videos", "/video/generations", "/video/tasks", "/generateContent", "/streamGenerateContent"} {
+	for _, suffix := range []string{"/chat/completions", "/responses", "/messages", "/images/generations", "/images/edits", "/images/generations/async", "/images/edits/async", "/videos", "/video/generations", "/video/tasks", happyWanCreatePath, "/generateContent", "/streamGenerateContent"} {
 		if strings.HasSuffix(path, suffix) {
 			generation = true
 			break
@@ -46,6 +46,11 @@ func ClaimSEPUpstreamDispatch(req *http.Request, accountID int64) error {
 		generation = true
 	}
 	if !generation {
+		// Routes outside the dispatch claim, such as Bedrock InvokeModel, can
+		// still send model requests. Keep their existing retry behavior.
+		if e.chatUntrackedDispatch != nil {
+			e.chatUntrackedDispatch.Store(true)
+		}
 		return nil
 	}
 	req.GetBody = nil

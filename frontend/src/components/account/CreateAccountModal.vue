@@ -3796,7 +3796,8 @@ const openAIImageProtocolOptions = computed(() => [
 ])
 const openAIVideoProtocolOptions = computed(() => [
   { value: 'openai_videos', label: t('admin.accounts.openai.videoProtocolNative') },
-  { value: 'naoshengyun_legacy', label: t('admin.accounts.openai.videoProtocolLegacy') }
+  { value: 'naoshengyun_legacy', label: t('admin.accounts.openai.videoProtocolLegacy') },
+  { value: 'aliyun_happywan', label: t('admin.accounts.openai.videoProtocolHappyWan') }
 ])
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)

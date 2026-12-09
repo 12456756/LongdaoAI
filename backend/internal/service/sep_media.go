@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/shopspring/decimal"
 	"github.com/tidwall/gjson"
@@ -193,7 +192,7 @@ func (s *SEPService) refreshVideoBilling(ctx context.Context, integration, execu
 	}
 	var id, task, enterprise string
 	var keyID, pk int64
-	err := s.db.QueryRowContext(ctx, `SELECT x.id,task_id,api_key_id,enterprise_pk,e.enterprise_id FROM sep_executions x JOIN sep_enterprises e ON e.id=x.enterprise_pk WHERE x.integration_id=$1 AND execution_id=$2 AND kind='video' AND fee_status<>'final' AND task_id IS NOT NULL`, integration, executionID).Scan(&id, &task, &keyID, &pk, &enterprise)
+	err := s.db.QueryRowContext(ctx, `SELECT x.id,task_id,api_key_id,enterprise_pk,e.enterprise_id FROM sep_executions x JOIN sep_enterprises e ON e.id=x.enterprise_pk WHERE x.integration_id=$1 AND execution_id=$2 AND kind='video' AND fee_status<>'final' AND task_id IS NOT NULL AND COALESCE(video_poll_after,'-infinity')<=NOW() AND COALESCE(video_poll_lease_until,'-infinity')<=NOW()`, integration, executionID).Scan(&id, &task, &keyID, &pk, &enterprise)
 	if err != nil {
 		return
 	}
@@ -218,9 +217,7 @@ func (s *SEPService) refreshVideoBilling(ctx context.Context, integration, execu
 	copyKey := *key
 	key = &copyKey
 	key.SEP = &SEPExecution{EnterprisePK: pk, EnterpriseID: enterprise, IntegrationID: integration, Kind: "video", Service: s}
-	refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	if err = s.RefreshVideo(refreshCtx, key, task); err != nil {
+	if err = s.RefreshVideo(ctx, key, task); err != nil {
 		remember(fmt.Errorf("Refresh original video task %s: %w", task, err))
 	}
 }
