@@ -64,12 +64,20 @@ before the write-open boundary is:
 python3 /www/longdao/deploy/isolated_upgrade.py rollback
 ```
 
-The previous shared-database release script is incompatible with this topology.
-Do not run it or the old unqualified Compose wrapper after the isolated upgrade.
-Use the candidate Compose with project name `longdao-upgrade` for inspection and
-service maintenance; prepare subsequent releases against the active environment,
-not the retained original database. The active topology is recorded in
-`/www/longdao/deploy/isolated-active.json`.
+Keep the isolated PostgreSQL, Redis, mounts and networks when restoring blue/green.
+The updated Huawei publisher supports a one-time administrator command,
+`huawei_release.py --adopt-isolated-blue-green VERSION`, using the image already
+running in `longdao-ai-next`. It verifies green before switching both domains,
+then removes the superseded app container. Blue listens on host port 18081 and
+green on 18080; only the active color normally runs. The database and Redis
+containers retain their `-next` names.
+
+After adoption, `huawei_release.py --check` and `--version VERSION` use the
+active Compose and alternate the app colors. Use project `longdao-upgrade` and
+the Compose path recorded by the active environment for manual maintenance.
+The active app, port and data environment are recorded in
+`/www/longdao/deploy/isolated-active.json`. Do not use the historical stack to
+release or restore production.
 
 ## Release Result
 
@@ -83,7 +91,6 @@ absolute expiration times matched for 125 records in the rehearsal.
 Public health/version, original key model catalogs, image/video pricing and an
 existing signed PNG reference HEAD all passed. SEP process identities remained
 unchanged. No additional paid model call was issued for deployment verification.
-The shared-database release entry is explicitly blocked when isolated-active.json
-exists. The server Compose wrapper now uses project `longdao-upgrade` and the
-active isolated Compose. Private acceptance evidence is stored in the environment
-directory; no production credentials or database backups are committed here.
+The shared-database path remains blocked while the isolated environment is
+active. Private acceptance evidence is stored in the environment directory; no
+production credentials or database backups are committed here.

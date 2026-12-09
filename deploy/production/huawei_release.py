@@ -23,6 +23,11 @@ EDGE_DOCKER = ['/usr/bin/docker', '-H', 'unix:///var/run/docker.sock']
 CADDY = Path('/www/sep/deploy/Caddyfile')
 BEGIN, END = '# LONGDAO-AI-BEGIN', '# LONGDAO-AI-END'
 PORTS = {'green': 18080, 'blue': 18081}
+NEXT_PORT = 18082
+UPGRADE_PROJECT = 'longdao-upgrade'
+UPGRADE_POSTGRES = 'longdao-ai-postgres-next'
+UPGRADE_REDIS = 'longdao-ai-redis-next'
+NEXT_APP = 'longdao-ai-next'
 APP_DATA_MOUNT = '/www/longdao/app-data:/app/data'
 VIDEO_REFERENCE_MOUNT = '/www/longdao/media/video-inputs:/app/media/video-inputs'
 REPO = 'ghcr.io/12456756/sub2api'
@@ -60,12 +65,17 @@ def replace_ai(text, block):
     return text.replace(old, block, 1)
 
 
-def block_color(block):
-    matches = re.findall(r'^\s*reverse_proxy 172\.19\.0\.1:(18080|18081)\s*\{', block, re.M)
+def block_color(block, allow_next=False):
+    matches = re.findall(r'^\s*reverse_proxy 172\.19\.0\.1:(18080|18081|18082)\s*\{', block, re.M)
     expected = 2 if 'images.longdaoec.com {' in block else 1
     if len(matches) != expected or len(set(matches)) != 1 or 'ai.longdaoec.com {' not in block:
         raise RuntimeError('Unexpected AI upstream configuration')
-    return {str(port): color for color, port in PORTS.items()}[matches[0]]
+    colors = {str(port): color for color, port in PORTS.items()}
+    if allow_next:
+        colors[str(NEXT_PORT)] = 'next'
+    if matches[0] not in colors:
+        raise RuntimeError('Unexpected AI upstream configuration')
+    return colors[matches[0]]
 
 
 def validate_app_mounts(service):
@@ -78,9 +88,12 @@ def target_service(current, color, image):
     service = copy.deepcopy(current)
     service['image'] = image
     service['container_name'] = 'longdao-ai-' + color
-    service['environment']['SERVER_PORT'] = str(PORTS[color])
-    service['healthcheck']['test'] = ['CMD', 'wget', '-q', '-T', '5', '-O',
-                                     '/dev/null', 'http://172.19.0.1:%s/health' % PORTS[color]]
+    if service.get('network_mode') == 'host':
+        service['environment']['SERVER_PORT'] = str(PORTS[color])
+        service['healthcheck']['test'] = ['CMD', 'wget', '-q', '-T', '5', '-O',
+                                         '/dev/null', 'http://172.19.0.1:%s/health' % PORTS[color]]
+    else:
+        service['ports'] = ['172.19.0.1:%s:8080' % PORTS[color]]
     service['restart'] = 'unless-stopped'
     # Explicit service names only; these profiles prevent accidental two-color
     # startup by an unqualified `compose up` after the first deployment.
@@ -100,6 +113,7 @@ class Release:
     def __init__(self):
         self.deploy = ROOT / 'deploy'
         self.compose_path = self.deploy / 'compose.json'
+        self.isolated = None
         self.timestamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
         self.log_path = ROOT / 'logs' / ('release-' + self.timestamp + '.log')
         self.log = self.log_path.open('a')
@@ -138,7 +152,14 @@ class Release:
 
     def edge_state(self):
         result = {}
-        for name in SEP:
+        names = SEP
+        if self.isolated is not None:
+            names = sorted(name for name in self.capture(
+                EDGE_DOCKER + ['ps', '--format', '{{.Names}}']).splitlines()
+                           if name.startswith('sep-'))
+            if 'sep-caddy' not in names:
+                raise RuntimeError('SEP edge container is not running')
+        for name in names:
             data = self.inspect(name, edge=True)
             if not data['State']['Running']:
                 raise RuntimeError('SEP service is not running: ' + name)
@@ -180,9 +201,21 @@ class Release:
         encoded = json.dumps(catalog.get('data'), sort_keys=True, separators=(',', ':')).encode()
         return hashlib.sha256(encoded).hexdigest()
 
-    def preflight(self):
-        if (ROOT / 'deploy/isolated-active.json').exists():
-            raise RuntimeError('Isolated database environment is active; the shared-database release entry is disabled. Inspect deploy/isolated-active.json and use the active environment runbook.')
+    def preflight(self, adopt=False):
+        state_path = self.deploy / 'isolated-active.json'
+        state = read_json(state_path) if state_path.exists() else None
+        if state is not None:
+            expected_env = ROOT / 'environments/2026.11.27-1'
+            if (state.get('environment') != str(expected_env)
+                    or expected_env.resolve() != expected_env
+                    or state.get('postgres') != UPGRADE_POSTGRES
+                    or state.get('redis') != UPGRADE_REDIS
+                    or (state.get('app') == NEXT_APP) != adopt):
+                raise RuntimeError('Isolated environment does not match requested release mode; the shared-database release entry is disabled')
+            self.isolated = state
+            self.compose_path = expected_env / 'compose.json'
+        elif adopt:
+            raise RuntimeError('Expected active isolated environment')
         binding = read_json(self.deploy / 'release-target.json')
         if Path('/etc/machine-id').read_text().strip() != binding['machine_id']:
             raise RuntimeError('Wrong target machine')
@@ -205,11 +238,66 @@ class Release:
         self.run(['/usr/bin/systemctl', 'is-active', '--quiet', 'longdao-docker', 'longdao-containerd'])
         self.config = read_json(self.compose_path)
         self.old_block = ai_block(CADDY.read_text())
-        self.current = block_color(self.old_block)
+        self.current = block_color(self.old_block, allow_next=adopt)
+        if adopt and self.current != 'next':
+            raise RuntimeError('Expected the existing isolated application route')
         self.target = 'blue' if self.current == 'green' else 'green'
-        self.current_service = 'sub2api-' + self.current
+        self.current_service = 'app' if adopt else 'sub2api-' + self.current
         self.target_name = 'longdao-ai-' + self.target
         service = self.config['services'][self.current_service]
+        if self.isolated is not None:
+            self.check_isolated_config(service)
+        else:
+            self.check_legacy_config(service)
+        inactive_id = self.capture(DOCKER + ['ps', '-q', '--filter',
+                                           'name=^/' + self.target_name + '$']).strip()
+        if inactive_id:
+            raise RuntimeError('Inactive color is still running; finish the previous release drain first')
+        self.sep_before = self.edge_state()
+        self.run(EDGE_DOCKER + ['exec', 'sep-caddy', 'caddy', 'validate',
+                               '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile'])
+        self.smoke('http://172.19.0.1:%s' % self.current_port)
+        self.smoke('https://ai.longdaoec.com')
+        self.catalog_before = self.key_catalog('https://ai.longdaoec.com')
+        self.say('Preflight passed: Huawei target, data disk, isolated runtime, current color ' + self.current)
+
+    @property
+    def current_name(self):
+        return NEXT_APP if self.current == 'next' else 'longdao-ai-' + self.current
+
+    @property
+    def current_port(self):
+        return NEXT_PORT if self.current == 'next' else PORTS[self.current]
+
+    def check_isolated_config(self, service):
+        envroot = Path(self.isolated['environment'])
+        if (self.isolated['app'] != self.current_name or self.isolated['port'] != self.current_port
+                or self.config.get('name', UPGRADE_PROJECT) != UPGRADE_PROJECT
+                or self.config['services']['postgres'].get('container_name') != UPGRADE_POSTGRES
+                or self.config['services']['redis'].get('container_name') != UPGRADE_REDIS
+                or service.get('container_name') != self.current_name
+                or service.get('ports') != ['172.19.0.1:%s:8080' % self.current_port]
+                or service.get('networks') != ['data', 'egress']
+                or service.get('network_mode')
+                or service.get('volumes') != [str(envroot / 'app-data') + ':/app/data',
+                                              str(envroot / 'video-inputs') + ':/app/media/video-inputs']):
+            raise RuntimeError('Unexpected isolated Compose topology')
+        expected = {'SERVER_HOST': '0.0.0.0', 'SERVER_PORT': '8080',
+                    'DATABASE_HOST': UPGRADE_POSTGRES, 'DATABASE_PORT': '5432',
+                    'DATABASE_DBNAME': 'sub2api', 'REDIS_HOST': UPGRADE_REDIS,
+                    'REDIS_PORT': '6379', 'AUTO_SETUP': 'false'}
+        if any(str(service['environment'].get(k)) != v for k, v in expected.items()):
+            raise RuntimeError('Unexpected isolated application endpoints')
+        for name in [UPGRADE_POSTGRES, UPGRADE_REDIS, self.current_name]:
+            info = self.healthy(name) if name == self.current_name else self.inspect(name)
+            if (not info['State']['Running'] or info['State'].get('OOMKilled')
+                    or info['Config']['Labels'].get('com.docker.compose.project') != UPGRADE_PROJECT):
+                raise RuntimeError('Unexpected active container: ' + name)
+        self.run(DOCKER + ['exec', UPGRADE_POSTGRES, 'pg_isready', '-q', '-U', 'sub2api', '-d', 'sub2api'])
+        if self.capture(DOCKER + ['exec', UPGRADE_REDIS, 'redis-cli', 'PING']).strip() != 'PONG':
+            raise RuntimeError('Isolated Redis did not respond to PING')
+
+    def check_legacy_config(self, service):
         env = service['environment']
         expected = {'SERVER_HOST': '172.19.0.1', 'SERVER_PORT': str(PORTS[self.current]),
                     'DATABASE_HOST': '127.0.0.1', 'DATABASE_PORT': '15432',
@@ -232,27 +320,21 @@ class Release:
                         raise RuntimeError('Application colors must share video reference mounts')
         for name in ['longdao-ai-postgres', 'longdao-ai-redis', 'longdao-ai-' + self.current]:
             self.healthy(name)
-        inactive_id = self.capture(DOCKER + ['ps', '-q', '--filter',
-                                           'name=^/' + self.target_name + '$']).strip()
-        if inactive_id:
-            raise RuntimeError('Inactive color is still running; finish the previous release drain first')
-        self.sep_before = self.edge_state()
-        self.run(EDGE_DOCKER + ['exec', 'sep-caddy', 'caddy', 'validate',
-                               '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile'])
-        self.smoke('http://172.19.0.1:%s' % PORTS[self.current])
-        self.smoke('https://ai.longdaoec.com')
-        self.catalog_before = self.key_catalog('https://ai.longdaoec.com')
-        self.say('Preflight passed: Huawei target, data disk, isolated runtime, current color ' + self.current)
 
     def backup(self, directory):
         directory.mkdir(mode=0o700)
         self.say('Backing up PostgreSQL, app files, Redis and private deployment configuration')
-        self.run(DOCKER + ['exec', 'longdao-ai-postgres', 'pg_dump', '-h', '127.0.0.1',
-                          '-p', '15432', '-U', 'sub2api', '-d', 'sub2api', '-Fc'],
+        data_root = Path(self.isolated['environment']) if self.isolated else ROOT
+        postgres = UPGRADE_POSTGRES if self.isolated else 'longdao-ai-postgres'
+        redis = UPGRADE_REDIS if self.isolated else 'longdao-ai-redis'
+        pg_endpoint = [] if self.isolated else ['-h', '127.0.0.1', '-p', '15432']
+        redis_endpoint = [] if self.isolated else ['-p', '16379']
+        self.run(DOCKER + ['exec', postgres, 'pg_dump'] + pg_endpoint +
+                 ['-U', 'sub2api', '-d', 'sub2api', '-Fc'],
                  output=directory / 'sub2api.dump', timeout=900)
         # pg_restore --list requires the dump stream, rather than the host path.
         with (directory / 'sub2api.dump').open('rb') as stream:
-            r = subprocess.run(DOCKER + ['exec', '-i', 'longdao-ai-postgres',
+            r = subprocess.run(DOCKER + ['exec', '-i', postgres,
                                         'pg_restore', '--list'], stdin=stream,
                                stdout=self.log, stderr=self.log, timeout=60)
         if r.returncode:
@@ -260,12 +342,12 @@ class Release:
         # Active log files are append-only operational output, not restore
         # inputs. They remain on disk; exclude them from the release snapshot
         # so a live log write cannot invalidate the application-state archive.
-        self.run(['/usr/bin/tar', '--exclude=./logs', '-C', str(ROOT / 'app-data'), '-czf',
+        self.run(['/usr/bin/tar', '--exclude=./logs', '-C', str(data_root / 'app-data'), '-czf',
                   str(directory / 'app-data.tar.gz'), '.'])
         snapshot = '.release-' + self.timestamp + '.rdb'
-        self.run(DOCKER + ['exec', 'longdao-ai-redis', 'redis-cli', '-p', '16379',
-                          '--rdb', '/data/' + snapshot])
-        source = ROOT / 'redis' / snapshot
+        self.run(DOCKER + ['exec', redis, 'redis-cli'] + redis_endpoint +
+                 ['--rdb', '/data/' + snapshot])
+        source = data_root / 'redis' / snapshot
         try:
             shutil.copyfile(source, directory / 'redis.rdb')
         finally:
@@ -273,6 +355,8 @@ class Release:
         self.run(['/usr/bin/tar', '-C', str(ROOT), '-czf',
                   str(directory / 'deploy.private.tar.gz'), 'deploy'])
         (directory / 'Caddyfile.before.private').write_text(CADDY.read_text())
+        if self.isolated:
+            shutil.copyfile(self.compose_path, directory / 'isolated-compose.before.private.json')
         write_json(directory / 'release-before.json', {'color': self.current,
                    'image': self.config['services'][self.current_service]['image'],
                    'sep': self.sep_before, 'backup_mode': 'online snapshots; no cross-store transaction',
@@ -305,20 +389,48 @@ class Release:
         self.run(EDGE_DOCKER + ['exec', 'sep-caddy', 'caddy', 'reload', '--config',
                                '/etc/caddy/Caddyfile', '--adapter', 'caddyfile'])
 
-    def deploy_version(self, version, redeploy=False):
+    def release_state(self, version):
+        if self.isolated:
+            write_json(self.deploy / 'isolated-active.json',
+                       dict(self.isolated, app=self.target_name, color=self.target,
+                            port=PORTS[self.target], version=version))
+
+    def isolated_checks(self, target=None):
+        if self.isolated is None:
+            return
+        if target:
+            # This unauthenticated GET verifies upstream reachability without a model call.
+            status = self.capture(DOCKER + ['exec', target, 'curl', '-sS', '--max-time',
+                                            '10', '-o', '/dev/null', '-w', '%{http_code}',
+                                            'https://api.naoshengyun.com/v1/models']).strip()
+            if not re.fullmatch(r'[234]\d\d', status):
+                raise RuntimeError('Naoshengyun reachability probe returned HTTP ' + status)
+        else:
+            self.http('https://images.longdaoec.com/', status=404)
+            self.http('https://images.longdaoec.com/media/video-inputs/'
+                      '00000000-0000-0000-0000-000000000000', status=403)
+
+    def deploy_version(self, version, redeploy=False, adopt=False):
         if not VERSION.fullmatch(version):
             raise RuntimeError('Invalid version')
-        self.preflight()
-        image = REPO + ':' + version
-        self.say('Pulling immutable image into isolated runtime: ' + image)
-        self.run(DOCKER + ['pull', image], timeout=900)
+        if adopt:
+            self.preflight(adopt=True)
+            self.smoke('https://ai.longdaoec.com', version)
+            image = self.config['services'][self.current_service]['image']
+        else:
+            self.preflight()
+            image = REPO + ':' + version
+            self.say('Pulling immutable image into isolated runtime: ' + image)
+            self.run(DOCKER + ['pull', image], timeout=900)
         image_info = json.loads(self.capture(DOCKER + ['image', 'inspect', image]))[0]
         if image_info['Architecture'] != 'amd64' or image_info['Os'] != 'linux':
             raise RuntimeError('Release image platform mismatch')
         # No-op reruns verify the actual image and endpoints; they still exercise
         # the full GitHub SSH path without restarting a healthy same-image app.
-        active = self.inspect('longdao-ai-' + self.current)
-        if active['Image'] == image_info['Id'] and not redeploy:
+        active = self.inspect(self.current_name)
+        if adopt and active['Image'] != image_info['Id']:
+            raise RuntimeError('Configured image does not match the running application')
+        if active['Image'] == image_info['Id'] and not (redeploy or adopt):
             self.smoke('https://ai.longdaoec.com', version)
             if self.key_catalog('https://ai.longdaoec.com') != self.catalog_before:
                 raise RuntimeError('Existing API key catalog changed during verification')
@@ -330,19 +442,41 @@ class Release:
         directory = ROOT / 'backups' / ('release-' + self.timestamp + '-v' + version)
         self.backup(directory)
         candidate = copy.deepcopy(self.config)
-        candidate['services'][self.current_service]['profiles'] = [self.current]
+        if self.isolated:
+            candidate['name'] = UPGRADE_PROJECT
+        if not adopt:
+            candidate['services'][self.current_service]['profiles'] = [self.current]
         candidate['services']['sub2api-' + self.target] = target_service(
             self.config['services'][self.current_service], self.target, image)
-        candidate_path = self.deploy / ('compose.release-' + self.timestamp + '.json')
+        if adopt:
+            standby = target_service(self.config['services']['app'], 'blue', image)
+            standby['restart'] = 'no'
+            candidate['services']['sub2api-blue'] = standby
+            del candidate['services']['app']
+        candidate_path = self.compose_path.with_name('compose.release-' + self.timestamp + '.json')
         write_json(candidate_path, candidate)
         self.compose(candidate_path, 'config', '--quiet')
-        new_block = self.old_block.replace('172.19.0.1:%s' % PORTS[self.current],
+        new_block = self.old_block.replace('172.19.0.1:%s' % self.current_port,
                                            '172.19.0.1:%s' % PORTS[self.target])
         switched = False
         try:
-            self.say('Applying database migrations before starting target color')
-            self.compose(candidate_path, 'run', '--rm', '--no-deps', '-T',
-                         'sub2api-' + self.target, '/app/sub2api', '-migrate', timeout=900)
+            if adopt:
+                for color in PORTS:
+                    name = 'longdao-ai-' + color
+                    exists = self.capture(DOCKER + ['ps', '-aq', '--filter', 'name=^/' + name + '$']).strip()
+                    if not exists:
+                        continue
+                    prior = self.inspect(name)
+                    project = prior['Config']['Labels'].get('com.docker.compose.project')
+                    if prior['State']['Running'] or project not in ['longdao-ai', UPGRADE_PROJECT]:
+                        raise RuntimeError('Refusing to rename unexpected color container: ' + name)
+                    if project == 'longdao-ai':
+                        self.run(DOCKER + ['rename', name, name + '-legacy-' + self.timestamp])
+                self.compose(candidate_path, 'up', '--no-start', '--no-deps', 'sub2api-blue')
+            else:
+                self.say('Applying database migrations before starting target color')
+                self.compose(candidate_path, 'run', '--rm', '--no-deps', '-T',
+                             'sub2api-' + self.target, '/app/sub2api', '-migrate', timeout=900)
             self.say('Starting target color ' + self.target)
             self.compose(candidate_path, 'up', '-d', '--no-deps', '--wait', '--wait-timeout',
                          '180', 'sub2api-' + self.target, timeout=240)
@@ -352,6 +486,7 @@ class Release:
             self.smoke('http://172.19.0.1:%s' % PORTS[self.target], version)
             if self.key_catalog('http://172.19.0.1:%s' % PORTS[self.target]) != self.catalog_before:
                 raise RuntimeError('Target API key catalog differs from current production')
+            self.isolated_checks(self.target_name)
             # Reachability from the proxy network is distinct from host-local
             # health (UFW must permit both application color ports).
             self.run(EDGE_DOCKER + ['exec', 'sep-caddy', 'wget', '-q', '-T', '10',
@@ -372,11 +507,16 @@ class Release:
                 raise RuntimeError('Post-switch public verification failed')
             if self.edge_state() != self.sep_before:
                 raise RuntimeError('SEP continuity check failed')
+            self.isolated_checks()
             # Commit the routing-matched compose before draining the old app.
-            candidate['services'][self.current_service]['restart'] = 'no'
+            if not adopt:
+                candidate['services'][self.current_service]['restart'] = 'no'
             write_json(self.compose_path, candidate)
-            write_json(self.deploy / 'app-env.json',
-                       candidate['services']['sub2api-' + self.target]['environment'])
+            if self.isolated:
+                self.release_state(version)
+            else:
+                write_json(self.deploy / 'app-env.json',
+                           candidate['services']['sub2api-' + self.target]['environment'])
         except Exception:
             # Never restore the database automatically. Migrations must remain
             # compatible with the current app until the release is accepted.
@@ -387,12 +527,16 @@ class Release:
                 elif present != self.old_block:
                     raise RuntimeError('Concurrent proxy edit; manual recovery required, both apps retained')
             write_json(self.compose_path, self.config)
-            write_json(self.deploy / 'app-env.json',
-                       self.config['services'][self.current_service]['environment'])
+            if self.isolated:
+                write_json(self.deploy / 'isolated-active.json', self.isolated)
+            else:
+                write_json(self.deploy / 'app-env.json',
+                           self.config['services'][self.current_service]['environment'])
             # A migration failure may occur before the target container exists.
             exists = self.capture(DOCKER + ['ps', '-aq', '--filter',
                                           'name=^/' + self.target_name + '$']).strip()
-            if exists:
+            if exists and (not adopt or self.inspect(self.target_name)['Config']['Labels'].get(
+                    'com.docker.compose.project') == UPGRADE_PROJECT):
                 self.run(DOCKER + ['update', '--restart=no', self.target_name])
                 self.run(DOCKER + ['stop', '-t', '120', self.target_name], timeout=150)
             self.say('FAILED: old upstream retained/restored; database was not rolled back')
@@ -400,9 +544,9 @@ class Release:
         # Once the accepted release is committed, a drain failure must never
         # route traffic back to an old container that may already be stopped.
         self.say('Draining old color ' + self.current)
-        self.run(DOCKER + ['update', '--restart=no', 'longdao-ai-' + self.current])
-        self.run(DOCKER + ['stop', '-t', '120', 'longdao-ai-' + self.current], timeout=150)
-        old_state = self.inspect('longdao-ai-' + self.current)['State']
+        self.run(DOCKER + ['update', '--restart=no', self.current_name])
+        self.run(DOCKER + ['stop', '-t', '120', self.current_name], timeout=150)
+        old_state = self.inspect(self.current_name)['State']
         if old_state['Running'] or old_state.get('OOMKilled') or old_state['ExitCode'] != 0:
             write_json(self.deploy / 'last-release.json', {'version': version,
                        'image_id': image_info['Id'], 'color': self.target,
@@ -413,6 +557,12 @@ class Release:
         self.healthy(self.target_name)
         if self.edge_state() != self.sep_before:
             raise RuntimeError('SEP continuity check failed after drain')
+        if adopt:
+            self.smoke('https://ai.longdaoec.com', version)
+            self.isolated_checks()
+            if block_color(ai_block(CADDY.read_text())) != self.target:
+                raise RuntimeError('AI proxy changed before container removal')
+            self.run(DOCKER + ['rm', NEXT_APP])
         write_json(self.deploy / 'last-release.json', {'version': version, 'image_id': image_info['Id'],
                    'color': self.target, 'result': 'deployed', 'time_utc': self.timestamp,
                    'target_host': '121.37.128.126', 'runtime': SOCKET, 'backup': str(directory),
@@ -426,6 +576,7 @@ def main():
     choice = p.add_mutually_exclusive_group(required=True)
     choice.add_argument('--check', action='store_true')
     choice.add_argument('--version')
+    choice.add_argument('--adopt-isolated-blue-green', metavar='VERSION')
     p.add_argument('--redeploy', action='store_true', help='Exercise a same-image rollout (operator only)')
     args = p.parse_args()
     # This check precedes even opening a log/lock under the data directory.
@@ -440,6 +591,8 @@ def main():
         try:
             if args.check:
                 release.preflight()
+            elif args.adopt_isolated_blue_green:
+                release.deploy_version(args.adopt_isolated_blue_green, adopt=True)
             else:
                 release.deploy_version(args.version, redeploy=args.redeploy)
             return 0

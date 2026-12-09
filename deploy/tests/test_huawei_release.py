@@ -99,6 +99,21 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(target['environment']['SERVER_PORT'], '18081')
         self.assertEqual(target['container_name'], 'longdao-ai-blue')
 
+    def test_isolated_color_preserves_backing_services_and_internal_port(self):
+        service = {'environment': {'SERVER_PORT': '8080', 'DATABASE_HOST': release.UPGRADE_POSTGRES,
+                                   'REDIS_HOST': release.UPGRADE_REDIS},
+                   'networks': ['data', 'egress'], 'ports': ['172.19.0.1:18082:8080'],
+                   'volumes': ['app-data:/app/data', 'video-inputs:/app/media/video-inputs']}
+        target = release.target_service(service, 'blue', 'image')
+        for key in ['environment', 'networks', 'volumes']:
+            self.assertEqual(target[key], service[key])
+        self.assertEqual(target['ports'], ['172.19.0.1:18081:8080'])
+        self.assertEqual(service['ports'], ['172.19.0.1:18082:8080'])
+        transitional = BLOCK.replace(':18080', ':18082')
+        with self.assertRaises(RuntimeError):
+            release.block_color(transitional)
+        self.assertEqual(release.block_color(transitional, allow_next=True), 'next')
+
 
 class FailurePathTests(unittest.TestCase):
     def setUp(self):
@@ -150,6 +165,34 @@ class FailurePathTests(unittest.TestCase):
             self.r.deploy_version('2026.10.21-3')
         self.assertEqual(self.caddy.read_text(), BLOCK)
         self.assertFalse(any('stop' in c for c in self.commands))
+
+    def test_failed_isolated_cutover_restores_next_before_stopping_candidate(self):
+        original = BLOCK.replace(':18080', ':18082')
+        self.caddy.write_text(original)
+        self.r.old_block = original
+        self.r.config = {'name': release.UPGRADE_PROJECT, 'services': {'app': {
+            'image': 'old-image', 'environment': {'SERVER_PORT': '8080'},
+            'ports': ['172.19.0.1:18082:8080']}}}
+        self.r.isolated = {'app': release.NEXT_APP, 'port': 18082}
+        self.r.current, self.r.target = 'next', 'green'
+        self.r.current_service, self.r.target_name = 'app', 'longdao-ai-green'
+        self.r.preflight = lambda adopt=False: None
+        self.r.inspect = lambda name: {'Image': 'new-id', 'Config': {'Labels': {
+            'com.docker.compose.project': release.UPGRADE_PROJECT}}, 'State': {'Running': False}}
+        self.r.capture = lambda command, **kwargs: (
+            json.dumps([{'Id': 'new-id', 'Os': 'linux', 'Architecture': 'amd64'}])
+            if 'image' in command else 'id')
+        self.r.switch_edge = lambda expected, replacement, path: self.caddy.write_text(replacement)
+        def checks(target=None):
+            if target is None:
+                raise RuntimeError('image route check failed')
+        self.r.isolated_checks = checks
+        with self.assertRaisesRegex(RuntimeError, 'image route check failed'):
+            self.r.deploy_version('2026.12.09-1', adopt=True)
+        self.assertEqual(self.caddy.read_text(), original)
+        self.assertEqual(release.read_json(self.r.deploy / 'isolated-active.json'), self.r.isolated)
+        self.assertEqual([c[-1] for c in self.commands if 'stop' in c], ['longdao-ai-green'])
+        self.assertFalse(any('rm' in c for c in self.commands))
 
     def test_shared_database_entry_refuses_active_isolated_environment(self):
         (self.root/'deploy/isolated-active.json').write_text('{}')
