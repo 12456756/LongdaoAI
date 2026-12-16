@@ -13,10 +13,11 @@ import (
 )
 
 type SEPAccountBalance struct {
-	EnterpriseID string `json:"enterprise_id"`
-	Available    string `json:"available_paid_cny"`
-	Frozen       string `json:"frozen_paid_cny"`
-	ExchangeRate string `json:"exchange_rate"`
+	IntegrationID string `json:"integration_id"`
+	EnterpriseID  string `json:"enterprise_id"`
+	Available     string `json:"available_paid_cny"`
+	Frozen        string `json:"frozen_paid_cny"`
+	ExchangeRate  string `json:"exchange_rate"`
 }
 type SEPBalanceChange struct {
 	UserID       int64  `json:"user_id"`
@@ -61,14 +62,14 @@ func (s *SEPService) AccountBalances(ctx context.Context, ids []int64) (map[int6
 	if len(ids) == 0 {
 		return result, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT user_id,enterprise_id,available_cny::text,frozen_cny::text FROM sep_enterprises WHERE user_id=ANY($1)`, pq.Array(ids))
+	rows, err := s.db.QueryContext(ctx, `SELECT user_id,integration_id,enterprise_id,available_cny::text,frozen_cny::text FROM sep_enterprises WHERE user_id=ANY($1)`, pq.Array(ids))
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var id int64
 		var b SEPAccountBalance
-		if err = rows.Scan(&id, &b.EnterpriseID, &b.Available, &b.Frozen); err != nil {
+		if err = rows.Scan(&id, &b.IntegrationID, &b.EnterpriseID, &b.Available, &b.Frozen); err != nil {
 			rows.Close()
 			return nil, err
 		}

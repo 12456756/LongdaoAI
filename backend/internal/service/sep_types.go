@@ -18,6 +18,7 @@ import (
 const SEPSettingKey = "sep_integration_v1"
 
 type SEPConfig struct {
+	legacyIntegration    bool
 	Enabled              bool   `json:"enabled"`
 	IntegrationID        string `json:"integration_id"`
 	SigningKeyID         string `json:"signing_key_id"`

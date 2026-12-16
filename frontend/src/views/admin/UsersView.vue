@@ -1757,7 +1757,7 @@ const closeBalanceModal = () => {
 }
 
 const handleBalanceHistory = (user: AdminUser) => {
-	if (user.sep_balance) { window.location.assign('/admin/sep?enterprise=' + encodeURIComponent(user.sep_balance.enterprise_id)); return }
+	if (user.sep_balance) { const query = new URLSearchParams({ enterprise: user.sep_balance.enterprise_id }); if (user.sep_balance.integration_id) query.set('integration', user.sep_balance.integration_id); window.location.assign('/admin/sep?' + query); return }
   balanceHistoryUser.value = user
   showBalanceHistoryModal.value = true
 }

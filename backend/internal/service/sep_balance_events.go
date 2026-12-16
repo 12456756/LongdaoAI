@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -46,6 +47,17 @@ func validateSEPWebhook(raw string) error {
 	ip := net.ParseIP(u.Hostname())
 	if u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || (ip != nil && ip.IsLoopback()))) {
 		return SEPFailure(400, "INVALID_BALANCE_WEBHOOK_URL", "余额通知地址必须使用 HTTPS；本机测试仅允许回环地址 HTTP", "config")
+	}
+	return nil
+}
+
+func validateSEPCustomerWebhook(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || (u.Port() != "" && u.Port() != "443") {
+		return SEPFailure(400, "INVALID_BALANCE_WEBHOOK_URL", "客户余额通知地址必须使用公网 HTTPS 443 端口", "config")
+	}
+	if ip, err := netip.ParseAddr(u.Hostname()); err == nil && !videoPublicIP(ip) {
+		return SEPFailure(400, "INVALID_BALANCE_WEBHOOK_URL", "客户余额通知地址必须使用公网 IP", "config")
 	}
 	return nil
 }
@@ -118,7 +130,7 @@ func (s *SEPService) AcknowledgeBalanceEvent(ctx context.Context, integration, i
 	return nil
 }
 func (s *SEPService) RetryBalanceEvent(ctx context.Context, integration, id string) error {
-	cfg, err := s.Config(ctx)
+	cfg, err := s.IntegrationConfig(ctx, integration)
 	if err != nil {
 		return err
 	}
@@ -140,8 +152,14 @@ func (s *SEPService) StartBalanceSync() {
 		ctx, cancel := context.WithCancel(context.Background())
 		s.syncCancel = cancel
 		s.syncDone = make(chan struct{})
+		customerDone := make(chan struct{})
+		go func() {
+			defer close(customerDone)
+			s.runCustomerBalanceSync(ctx)
+		}()
 		go func() {
 			defer close(s.syncDone)
+			defer func() { <-customerDone }()
 			ticker := time.NewTicker(5 * time.Second)
 			defer ticker.Stop()
 			staleTicker := time.NewTicker(time.Minute)
@@ -184,12 +202,70 @@ func (s *SEPService) deliverBalanceEvents(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if cfg.BalanceWebhookURL == "" {
+	return s.deliverIntegrationBalanceEvents(ctx, cfg)
+}
+
+func (s *SEPService) runCustomerBalanceSync(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			query, cancel := context.WithTimeout(ctx, 5*time.Second)
+			integrations, err := s.ListIntegrations(query)
+			cancel()
+			if err != nil {
+				slog.Error("sep customer balance routing failed", "error", errordetail.Text(err.Error()))
+				continue
+			}
+			for _, entry := range integrations {
+				if ctx.Err() != nil {
+					return
+				}
+				if entry.Legacy {
+					continue
+				}
+				work, cancel := context.WithTimeout(ctx, 25*time.Second)
+				cfg, err := s.IntegrationConfig(work, entry.IntegrationID)
+				if err == nil {
+					err = s.deliverIntegrationBalanceEvents(work, cfg)
+				}
+				cancel()
+				if err != nil {
+					slog.Error("sep customer balance event dispatch failed", "integration_id", entry.IntegrationID, "error", errordetail.Text(err.Error()))
+				}
+			}
+		}
+	}
+}
+
+func (s *SEPService) deliverIntegrationBalanceEvents(ctx context.Context, cfg *SEPConfig) error {
+	if cfg.IntegrationID == "" || cfg.BalanceWebhookURL == "" {
 		return nil
 	}
-	if err = validateSEPWebhook(cfg.BalanceWebhookURL); err != nil {
+	if err := validateSEPWebhook(cfg.BalanceWebhookURL); err != nil {
 		return err
 	}
+	send := s.sendBalanceEvent
+	if !cfg.legacyIntegration {
+		if err := validateSEPCustomerWebhook(cfg.BalanceWebhookURL); err != nil {
+			return err
+		}
+		// Validate the resolved destination at dial time, with redirects disabled.
+		client, closeConnections := (&OpenAIGatewayService{}).legacyDownloadClient()
+		defer closeConnections()
+		client.Timeout = 8 * time.Second
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		send = func(ctx context.Context, target, id string, payload []byte) error {
+			return sendSEPBalanceEvent(ctx, client, target, id, payload)
+		}
+	}
+	return s.deliverSEPBalanceBatch(ctx, cfg, send)
+}
+
+func (s *SEPService) deliverSEPBalanceBatch(ctx context.Context, cfg *SEPConfig, send func(context.Context, string, string, []byte) error) error {
 	// Only the earliest unacknowledged event for each enterprise may be delivered.
 	rows, err := s.db.QueryContext(ctx, `WITH picked AS (SELECT v.event_id FROM sep_balance_events v JOIN sep_enterprises e ON e.id=v.enterprise_pk WHERE e.integration_id=$1 AND v.status<>'delivered' AND v.next_attempt_at<=NOW() AND NOT EXISTS(SELECT 1 FROM sep_balance_events p WHERE p.enterprise_pk=v.enterprise_pk AND p.sequence<v.sequence AND p.status<>'delivered') ORDER BY v.created_at FOR UPDATE OF v SKIP LOCKED LIMIT 10) UPDATE sep_balance_events v SET status='retrying',attempts=attempts+1,next_attempt_at=NOW()+INTERVAL '60 seconds' FROM picked WHERE v.event_id=picked.event_id RETURNING v.event_id,v.payload,v.attempts`, cfg.IntegrationID)
 	if err != nil {
@@ -215,7 +291,7 @@ func (s *SEPService) deliverBalanceEvents(ctx context.Context) error {
 		return err
 	}
 	for _, p := range batch {
-		err = s.sendBalanceEvent(ctx, cfg.BalanceWebhookURL, p.id, p.payload)
+		err = send(ctx, cfg.BalanceWebhookURL, p.id, p.payload)
 		if err == nil {
 			if err = s.AcknowledgeBalanceEvent(ctx, cfg.IntegrationID, p.id); err != nil {
 				return err
@@ -235,6 +311,11 @@ func (s *SEPService) deliverBalanceEvents(ctx context.Context) error {
 	return nil
 }
 func (s *SEPService) sendBalanceEvent(ctx context.Context, target, id string, payload []byte) error {
+	client := &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return sendSEPBalanceEvent(ctx, client, target, id, payload)
+}
+
+func sendSEPBalanceEvent(ctx context.Context, client *http.Client, target, id string, payload []byte) error {
 	key, keyID, err := sepEventSigningKey()
 	if err != nil {
 		return err
@@ -256,7 +337,6 @@ func (s *SEPService) sendBalanceEvent(ctx context.Context, target, id string, pa
 	req.Header.Set("X-Compute-Nonce", nonceText)
 	req.Header.Set("X-Compute-Signature", base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, []byte(canonical))))
 	req.Header.Set("Idempotency-Key", id)
-	client := &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	response, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("事件 %s 通知失败：%s", id, errordetail.Text(err.Error()))

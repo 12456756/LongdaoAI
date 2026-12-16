@@ -60,8 +60,8 @@ func (s *SEPService) AuthorizeGateway(ctx context.Context, r *http.Request, key 
 		if r.Header.Get("X-SEP-Key-ID") != "" || r.Header.Get("X-SEP-Enterprise-ID") != "" || r.Header.Get("X-SEP-Execution-ID") != "" || r.Header.Get("X-SEP-Signature") != "" {
 			return nil, SEPFailure(400, "BILLING_ORIGIN_CONFLICT", "直接计费不能同时携带 SEP 服务身份或执行编号", "authorize")
 		}
-		cfg, err = s.Config(ctx)
-		if err == nil && !cfg.Enabled {
+		cfg, err = s.IntegrationConfig(ctx, integration)
+		if err == nil && !cfg.Enabled && (cfg.legacyIntegration || !sepAllowsExistingWork(r)) {
 			return nil, SEPFailure(403, "SEP_DISABLED", "SEP 企业对接已停用，不能发起独立消费", "authorize")
 		}
 		if err == nil && !cfg.DirectBillingEnabled {

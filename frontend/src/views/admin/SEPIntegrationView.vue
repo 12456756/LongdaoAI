@@ -8,7 +8,7 @@
             config.enabled ? "已启用" : "未启用"
           }}</span>
         </div>
-        <button class="btn btn-secondary" :disabled="loading" @click="load">
+        <button class="btn btn-secondary" :disabled="loading || saving || selectedIntegration === newIntegration" @click="load">
           <Icon name="refresh" size="sm" />刷新
         </button>
       </header>
@@ -31,11 +31,22 @@
         </button>
       </p>
       <p v-if="success" class="feedback success" role="status">{{ success }}</p>
+      <div class="mb-4 flex flex-wrap items-end gap-3">
+        <label class="min-w-0">当前接入
+          <select v-model="selectedIntegration" class="input" aria-label="当前 SEP 接入" :disabled="loading || saving" @change="load">
+            <option value="">正式 SEP</option>
+            <option v-if="selectedIntegration === newIntegration" :value="newIntegration">新接入</option>
+            <option v-for="entry in integrations.filter(item => !item.legacy)" :key="entry.integration_id" :value="entry.integration_id">{{ entry.integration_id }}{{ entry.enabled ? '' : '（未启用）' }}</option>
+          </select>
+        </label>
+        <button type="button" class="btn btn-secondary" :disabled="loading || saving || selectedIntegration === newIntegration" @click="createNew">新增接入</button>
+        <button v-if="selectedIntegration && selectedIntegration !== newIntegration && config.enabled" type="button" class="btn btn-secondary" :disabled="loading || saving || !configReady" @click="pauseIntegration">停用接入</button>
+      </div>
       <div v-if="loading" class="py-12 text-center text-gray-500">
         加载中...
       </div>
       <form
-        v-else-if="active === 'config'"
+        v-else-if="active === 'config' && configReady"
         class="sep-form"
         @submit.prevent="save"
       >
@@ -43,7 +54,7 @@
           <div class="section-label">
             <h2>集成身份</h2>
             <label class="enable-label"
-              ><input v-model="config.enabled" type="checkbox" />启用 SEP
+              ><input v-model="config.enabled" type="checkbox" :disabled="selectedIntegration === newIntegration" />启用 SEP
               对接</label
             >
           </div>
@@ -139,7 +150,7 @@
           </button>
         </footer>
       </form>
-      <section v-else class="enterprise-section">
+      <section v-else-if="active === 'enterprises' && configReady" class="enterprise-section">
         <div class="enterprise-toolbar">
           <input
             v-model="search"
@@ -361,6 +372,7 @@ import {
   type SEPBill,
   type SEPConfig,
   type SEPEnterprise,
+  type SEPIntegrationSummary,
   type SEPLedger,
   type SEPBalanceEvents,
 } from "@/api/admin/sep";
@@ -371,7 +383,7 @@ import type { AdminGroup } from "@/types";
 const app = useAppStore();
 const route = useRoute()
 const rate = computed(() => app.balanceDisplayCnyRate);
-const config = reactive<SEPConfig>({
+const emptyConfig = (): SEPConfig => ({
   enabled: false,
   integration_id: "",
   signing_key_id: "",
@@ -384,6 +396,13 @@ const config = reactive<SEPConfig>({
   balance_webhook_url: '',
   direct_billing_enabled: false,
 });
+const config = reactive<SEPConfig>(emptyConfig());
+const newIntegration = ':new';
+const selectedIntegration = ref('');
+const integrations = ref<SEPIntegrationSummary[]>([]);
+const configReady = ref(false);
+const integrationScope = () => selectedIntegration.value || undefined;
+let detailVersion = 0;
 const tabs = [
   { key: "config", label: "对接配置" },
   { key: "enterprises", label: "企业账户" },
@@ -416,10 +435,11 @@ const syncStatus = (status: string) => ({ pending: '待同步', retrying: '同�
 async function loadSigningKey() { try { eventKey.value = await sepAPI.eventSigningKey() } catch (e) { error.value = extractApiErrorMessage(e, '读取通知签名公钥失败') } }
 async function loadEvents(more: boolean) {
   if (!detail.value) return
-  try { const data = await sepAPI.events(detail.value.enterprise.enterprise_id, more ? events.value?.after_sequence : '0'); if (more && events.value) data.items = [...events.value.items, ...data.items]; events.value = data }
+  const version = detailVersion;
+  try { const data = await sepAPI.events(detail.value.enterprise.enterprise_id, more ? events.value?.after_sequence : '0', integrationScope()); if (version !== detailVersion) return; if (more && events.value) data.items = [...events.value.items, ...data.items]; events.value = data }
   catch (e) { error.value = extractApiErrorMessage(e, '读取余额同步事件失败') }
 }
-async function retryEvent(id: string) { retrying.value = id; try { await sepAPI.retryEvent(id); await loadEvents(false) } catch (e) { error.value = extractApiErrorMessage(e, '重试同步事件失败') } finally { retrying.value = '' } }
+async function retryEvent(id: string) { const version = detailVersion; retrying.value = id; try { await sepAPI.retryEvent(id, integrationScope()); if (version === detailVersion) await loadEvents(false) } catch (e) { error.value = extractApiErrorMessage(e, '重试同步事件失败') } finally { retrying.value = '' } }
 const filtered = computed(() =>
   enterprises.value.filter((e) =>
     `${e.company_name} ${e.enterprise_id} ${e.admin_email}`
@@ -454,19 +474,42 @@ const feeStatus = (value: string) =>
       string
     >
   )[value] || value;
+function resetSelection() {
+  detailVersion++;
+  detail.value = null;
+  events.value = null;
+  ledger.value = null;
+  enterprises.value = [];
+  success.value = '';
+  error.value = '';
+}
+function createNew() {
+  resetSelection();
+  selectedIntegration.value = newIntegration;
+  Object.assign(config, emptyConfig());
+  integrationLocked.value = false;
+  configReady.value = true;
+  active.value = 'config';
+}
 async function load() {
+  if (selectedIntegration.value === newIntegration) return;
+  resetSelection();
+  configReady.value = false;
   loading.value = true;
-  error.value = "";
   try {
+    integrations.value = await sepAPI.integrations();
+    if (integrations.value.some(entry => entry.legacy && entry.integration_id === selectedIntegration.value)) selectedIntegration.value = '';
+    const scope = integrationScope();
     const [c, g, e] = await Promise.all([
-      sepAPI.config(),
+      scope ? sepAPI.integration(scope) : sepAPI.config(),
       getAll(),
-      sepAPI.enterprises(),
+      sepAPI.enterprises(scope),
     ]);
-    Object.assign(config, c);
+    Object.assign(config, emptyConfig(), c);
     integrationLocked.value = !!c.integration_id;
     groups.value = g;
     enterprises.value = e;
+    configReady.value = true;
   } catch (e) {
     error.value = extractApiErrorMessage(e, "读取 SEP 配置失败");
   } finally {
@@ -478,8 +521,14 @@ async function save() {
   error.value = "";
   success.value = "";
   try {
-    Object.assign(config, await sepAPI.save(config));
+    const scope = integrationScope();
+    const { integration_id, ...patch } = config;
+    const saved = scope === newIntegration ? await sepAPI.createIntegration({ ...patch, integration_id })
+      : scope ? await sepAPI.updateIntegration(scope, patch) : await sepAPI.save({ ...config });
+    if (scope === newIntegration) selectedIntegration.value = saved.integration_id;
+    Object.assign(config, emptyConfig(), saved);
     integrationLocked.value = !!config.integration_id;
+    integrations.value = await sepAPI.integrations();
     success.value = "配置已保存";
   } catch (e) {
     error.value = extractApiErrorMessage(e, "保存 SEP 配置失败");
@@ -487,15 +536,36 @@ async function save() {
     saving.value = false;
   }
 }
+async function pauseIntegration() {
+  const id = integrationScope();
+  if (!id || id === newIntegration) return;
+  saving.value = true;
+  error.value = '';
+  success.value = '';
+  try {
+    Object.assign(config, emptyConfig(), await sepAPI.updateIntegration(id, { enabled: false }));
+    integrations.value = await sepAPI.integrations();
+    success.value = '接入已停用';
+  } catch (e) {
+    error.value = extractApiErrorMessage(e, '停用接入失败');
+  } finally {
+    saving.value = false;
+  }
+}
 async function openEnterprise(id: string) {
+  const version = ++detailVersion;
   error.value = "";
   try {
-    detail.value = await sepAPI.detail(id);
+    const data = await sepAPI.detail(id, integrationScope());
+    if (version !== detailVersion) return;
+    detail.value = data;
     detailStatus.value = detail.value.enterprise.status;
+    for (const field of Object.keys(detailGroups)) delete detailGroups[field];
     for (const c of detail.value.enterprise.credentials || [])
       detailGroups[c.type] = c.group_id;
     ledger.value = null;
     await loadLedger(false);
+    if (version !== detailVersion) return;
     events.value = null;
     await loadEvents(false);
   } catch (e) {
@@ -510,8 +580,9 @@ async function saveEnterprise() {
       detail.value.enterprise.enterprise_id,
       detailStatus.value,
       detailGroups,
+      integrationScope(),
     );
-    enterprises.value = await sepAPI.enterprises();
+    enterprises.value = await sepAPI.enterprises(integrationScope());
     success.value = "企业设置已保存";
   } catch (e) {
     error.value = extractApiErrorMessage(e, "保存企业设置失败");
@@ -521,12 +592,15 @@ async function saveEnterprise() {
 }
 async function loadLedger(more: boolean) {
   if (!detail.value) return;
+  const version = detailVersion;
   try {
     const data = await sepAPI.ledger(
       detail.value.enterprise.enterprise_id,
       more ? ledger.value?.after_sequence : "0",
       more ? ledger.value?.snapshot_sequence : "0",
+      integrationScope(),
     );
+    if (version !== detailVersion) return;
     if (more && ledger.value)
       data.items = [...ledger.value.items, ...data.items];
     ledger.value = data;
@@ -534,7 +608,7 @@ async function loadLedger(more: boolean) {
     error.value = extractApiErrorMessage(e, "读取流水失败");
   }
 }
-onMounted(async () => { await load(); if (typeof route.query.enterprise === 'string') { active.value = 'enterprises'; await openEnterprise(route.query.enterprise) } });
+onMounted(async () => { if (typeof route.query.integration === 'string' && route.query.integration !== newIntegration) selectedIntegration.value = route.query.integration; await load(); if (configReady.value && typeof route.query.enterprise === 'string') { active.value = 'enterprises'; await openEnterprise(route.query.enterprise) } });
 </script>
 
 <style scoped>

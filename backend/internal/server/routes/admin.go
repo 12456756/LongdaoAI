@@ -26,12 +26,16 @@ func RegisterAdminRoutes(
 	if h.SEP != nil {
 		admin.GET("/sep/config", h.SEP.AdminConfig)
 		admin.PUT("/sep/config", h.SEP.AdminConfig)
+		admin.GET("/sep/integrations", h.SEP.AdminIntegrations)
+		admin.POST("/sep/integrations", h.SEP.AdminIntegrations)
+		admin.GET("/sep/integrations/:integrationId", h.SEP.AdminIntegration)
+		admin.PATCH("/sep/integrations/:integrationId", h.SEP.AdminIntegration)
 		admin.GET("/sep/billing-backlog", h.SEP.AdminBillingBacklog)
 		admin.GET("/sep/enterprises", h.SEP.AdminEnterprises)
 		admin.GET("/sep/enterprises/:enterpriseId", h.SEP.AdminEnterprise)
 		admin.PUT("/sep/enterprises/:enterpriseId", h.SEP.AdminEnterprise)
 		admin.GET("/sep/enterprises/:enterpriseId/ledger", h.SEP.AdminLedger)
-		admin.GET("/sep/enterprises/:enterpriseId/balance-events", h.SEP.BalanceEvents)
+		admin.GET("/sep/enterprises/:enterpriseId/balance-events", h.SEP.AdminBalanceEvents)
 		admin.POST("/sep/balance-events/:eventId/retry", h.SEP.RetryBalanceEvent)
 		admin.GET("/sep/balance-events/signing-key", h.SEP.EventSigningKey)
 	}

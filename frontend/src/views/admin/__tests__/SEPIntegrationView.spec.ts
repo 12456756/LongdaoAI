@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import SEPIntegrationView from '../SEPIntegrationView.vue'
 
-const api = vi.hoisted(() => ({ config: vi.fn(), save: vi.fn(), enterprises: vi.fn(), detail: vi.fn(), update: vi.fn(), ledger: vi.fn(), groups: vi.fn(), events: vi.fn(), retryEvent: vi.fn(), eventSigningKey: vi.fn() }))
+const api = vi.hoisted(() => ({ config: vi.fn(), save: vi.fn(), enterprises: vi.fn(), detail: vi.fn(), update: vi.fn(), ledger: vi.fn(), groups: vi.fn(), events: vi.fn(), retryEvent: vi.fn(), eventSigningKey: vi.fn(), integrations: vi.fn(), integration: vi.fn(), updateIntegration: vi.fn() }))
 vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }) }))
 vi.mock('@/api/admin/sep', () => ({ sepAPI: api }))
 vi.mock('@/api/admin/groups', () => ({ getAll: api.groups, default: { getAll: api.groups } }))
@@ -13,6 +13,7 @@ describe('SEP integration administration', () => {
     vi.clearAllMocks()
     const config = { enabled: false, integration_id: 'sep-test', signing_key_id: 'sign-v1', signing_public_key: 'public-sign', encryption_key_id: 'encrypt-v1', encryption_public_key: 'public-encrypt', chat_group_id: 1, image_group_id: 2, video_group_id: 2 }
     api.config.mockResolvedValue(config)
+    api.integrations.mockResolvedValue([{ integration_id: 'sep-test', enabled: false, legacy: true }])
     api.save.mockImplementation(async value => value)
     api.enterprises.mockResolvedValue([])
     api.events.mockResolvedValue({ items: [], after_sequence: '0', has_more: false })
@@ -52,6 +53,21 @@ describe('SEP integration administration', () => {
     await wrapper.findAll('button').find(b => b.text() === '查看')!.trigger('click'); await flushPromises()
     expect(wrapper.text()).toContain('HTTP 409：enterprise binding missing')
     await wrapper.findAll('button').find(b => b.text() === '重试')!.trigger('click'); await flushPromises()
-    expect(api.retryEvent).toHaveBeenCalledWith('event-1')
+    expect(api.retryEvent).toHaveBeenCalledWith('event-1', undefined)
+  })
+  it('scopes enterprise requests and pausing to the selected customer', async () => {
+    const legacy = { integration_id: 'sep-test', enabled: false, legacy: true }
+    const customer = { integration_id: 'customer-a', enabled: true, balance_webhook_url: 'https://sep.example.test/events' }
+    api.integrations.mockResolvedValue([legacy, { ...customer, legacy: false }])
+    api.integration.mockResolvedValue(customer)
+    api.updateIntegration.mockResolvedValue({ ...customer, enabled: false })
+    const wrapper = render(); await flushPromises()
+    await wrapper.get('select[aria-label="当前 SEP 接入"]').setValue('customer-a'); await flushPromises()
+    expect(api.enterprises).toHaveBeenLastCalledWith('customer-a')
+    await wrapper.findAll('button').find(b => b.text() === '停用接入')!.trigger('click'); await flushPromises()
+    expect(api.updateIntegration).toHaveBeenCalledWith('customer-a', { enabled: false })
+    expect(api.save).not.toHaveBeenCalled()
+    await wrapper.get('select[aria-label="当前 SEP 接入"]').setValue(''); await flushPromises()
+    expect(api.enterprises).toHaveBeenLastCalledWith(undefined)
   })
 })

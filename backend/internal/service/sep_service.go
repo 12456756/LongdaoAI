@@ -50,11 +50,11 @@ func (s *SEPService) Config(ctx context.Context) (*SEPConfig, error) {
 	raw, err := s.settings.settingRepo.GetValue(ctx, SEPSettingKey)
 	if err != nil {
 		if errors.Is(err, ErrSettingNotFound) {
-			return &SEPConfig{}, nil
+			return &SEPConfig{legacyIntegration: true}, nil
 		}
 		return nil, err
 	}
-	c := &SEPConfig{}
+	c := &SEPConfig{legacyIntegration: true}
 	if raw != "" {
 		err = json.Unmarshal([]byte(raw), c)
 	}
@@ -68,11 +68,18 @@ func parseSEPPublicKey(raw string) (any, error) {
 	return x509.ParsePKIXPublicKey(b.Bytes)
 }
 func (s *SEPService) SaveConfig(ctx context.Context, c *SEPConfig) error {
-	if err := validateSEPWebhook(c.BalanceWebhookURL); err != nil {
-		return err
-	}
 	previous, err := s.Config(ctx)
 	if err != nil {
+		return err
+	}
+	if err = s.validateIntegrationConfig(ctx, c, previous, false); err != nil {
+		return err
+	}
+	return sepIntegrationWriteError(s.settings.settingRepo.Set(ctx, SEPSettingKey, string(sepJSON(c))))
+}
+
+func (s *SEPService) validateIntegrationConfig(ctx context.Context, c, previous *SEPConfig, customer bool) error {
+	if err := validateSEPWebhook(c.BalanceWebhookURL); err != nil {
 		return err
 	}
 	if previous.IntegrationID != "" && c.IntegrationID != previous.IntegrationID {
@@ -84,12 +91,17 @@ func (s *SEPService) SaveConfig(ctx context.Context, c *SEPConfig) error {
 	if previous.EncryptionKeyID != "" && previous.EncryptionKeyID == c.EncryptionKeyID && previous.EncryptionPublicKey != c.EncryptionPublicKey {
 		return sepConflict("KEY_VERSION_REUSED", "更换加密公钥必须使用新的版本编号")
 	}
-	if c.Enabled {
+	if customer {
+		if err := validateSEPCustomerWebhook(c.BalanceWebhookURL); err != nil {
+			return err
+		}
+	}
+	if c.Enabled || customer {
 		if s.billing != nil && s.billing.cfg != nil && s.billing.cfg.RunMode == config.RunModeSimple {
 			return SEPFailure(400, "SEP_STANDARD_MODE_REQUIRED", "SEP 结算需要启用平台标准计费运行模式", "config")
 		}
 		for _, id := range []string{c.IntegrationID, c.SigningKeyID, c.EncryptionKeyID} {
-			if err = sepID(id); err != nil {
+			if err := sepID(id); err != nil {
 				return err
 			}
 			if len(id) > 100 {
@@ -121,14 +133,14 @@ func (s *SEPService) SaveConfig(ctx context.Context, c *SEPConfig) error {
 			}
 		}
 	}
-	return s.settings.settingRepo.Set(ctx, SEPSettingKey, string(sepJSON(c)))
+	return nil
 }
 func (s *SEPService) Authenticate(ctx context.Context, r *http.Request, body []byte) (*SEPConfig, error) {
-	c, err := s.Config(ctx)
+	c, legacy, err := s.integrationBySigningKey(ctx, r.Header.Get("X-SEP-Key-ID"))
 	if err != nil {
 		return nil, err
 	}
-	if !c.Enabled {
+	if legacy && !c.Enabled {
 		return nil, SEPFailure(403, "SEP_INTEGRATION_DISABLED", "SEP 集成未启用", "authenticate")
 	}
 	ts, err := strconv.ParseInt(r.Header.Get("X-SEP-Timestamp"), 10, 64)
@@ -146,6 +158,9 @@ func (s *SEPService) Authenticate(ctx context.Context, r *http.Request, body []b
 	sig, err := base64.RawURLEncoding.DecodeString(r.Header.Get("X-SEP-Signature"))
 	if err != nil || !ok || !ed25519.Verify(pub, []byte(SEPCanonicalRequest(r, body)), sig) {
 		return nil, SEPFailure(401, "INVALID_SERVICE_SIGNATURE", "SEP 服务签名校验失败", "authenticate")
+	}
+	if !c.Enabled && !sepAllowsExistingWork(r) {
+		return nil, SEPFailure(403, "SEP_INTEGRATION_DISABLED", "SEP 集成未启用，不能发起新业务", "authenticate")
 	}
 	result, err := s.db.ExecContext(ctx, `INSERT INTO sep_request_nonces(integration_id,nonce,expires_at) VALUES($1,$2,NOW()+INTERVAL '10 minutes') ON CONFLICT DO NOTHING`, c.IntegrationID, r.Header.Get("X-SEP-Nonce"))
 	if err != nil {
@@ -300,11 +315,11 @@ func (s *SEPService) Balance(ctx context.Context, integration, id string) (*SEPB
 	}
 	return b, err
 }
-func (s *SEPService) ListEnterprises(ctx context.Context, limit int) ([]SEPEnterprise, error) {
+func (s *SEPService) ListEnterprises(ctx context.Context, integration string, limit int) ([]SEPEnterprise, error) {
 	if limit < 1 || limit > 200 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,integration_id,enterprise_id,user_id,company_name,admin_email,status FROM sep_enterprises ORDER BY id DESC LIMIT $1`, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,integration_id,enterprise_id,user_id,company_name,admin_email,status FROM sep_enterprises WHERE integration_id=$1 ORDER BY id DESC LIMIT $2`, integration, limit)
 	if err != nil {
 		return nil, err
 	}

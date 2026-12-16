@@ -86,7 +86,7 @@ export interface User {
   wechat_bound?: boolean
   role: 'admin' | 'user' // User role for authorization
   balance: number // User balance for API usage
-  sep_balance?: { enterprise_id: string; available_paid_cny: string; frozen_paid_cny: string; exchange_rate: string }
+  sep_balance?: { integration_id?: string; enterprise_id: string; available_paid_cny: string; frozen_paid_cny: string; exchange_rate: string }
   sep_balance_receipt?: { business_ref: string; event_id: string; sync_status: string; committed: boolean; available_paid_cny: string }
   frozen_balance?: number // Balance currently held by async batch jobs
   concurrency: number // Allowed concurrent requests

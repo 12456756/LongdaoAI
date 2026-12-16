@@ -213,18 +213,24 @@ func (h *SEPHandler) AdminConfig(c *gin.Context) {
 
 func (h *SEPHandler) EventSigningKey(c *gin.Context) { h.send(c, service.SEPEventPublicKey(), nil) }
 func (h *SEPHandler) BalanceEvents(c *gin.Context) {
-	cfg, err := h.svc.Config(c.Request.Context())
+	h.balanceEvents(c, h.config(c).IntegrationID)
+}
+func (h *SEPHandler) AdminBalanceEvents(c *gin.Context) {
+	cfg, err := h.adminIntegration(c)
 	if err != nil {
 		h.failure(c, err)
 		return
 	}
+	h.balanceEvents(c, cfg.IntegrationID)
+}
+func (h *SEPHandler) balanceEvents(c *gin.Context, integration string) {
 	after, err := strconv.ParseInt(c.DefaultQuery("after_sequence", "0"), 10, 64)
 	limit, e2 := strconv.Atoi(c.DefaultQuery("limit", "100"))
 	if err != nil || e2 != nil {
 		h.failure(c, service.SEPFailure(400, "INVALID_EVENT_CURSOR", "同步事件查询的游标或条数不是整数", "events"))
 		return
 	}
-	result, err := h.svc.BalanceEvents(c.Request.Context(), cfg.IntegrationID, c.Param("enterpriseId"), after, limit)
+	result, err := h.svc.BalanceEvents(c.Request.Context(), integration, c.Param("enterpriseId"), after, limit)
 	h.send(c, result, err)
 }
 func (h *SEPHandler) AcknowledgeBalanceEvent(c *gin.Context) {
@@ -235,7 +241,7 @@ func (h *SEPHandler) AcknowledgeBalanceEvent(c *gin.Context) {
 	h.send(c, gin.H{"event_id": c.Param("eventId"), "status": "applied"}, err)
 }
 func (h *SEPHandler) RetryBalanceEvent(c *gin.Context) {
-	cfg, err := h.svc.Config(c.Request.Context())
+	cfg, err := h.adminIntegration(c)
 	if err != nil {
 		h.failure(c, err)
 		return
@@ -244,11 +250,16 @@ func (h *SEPHandler) RetryBalanceEvent(c *gin.Context) {
 	h.send(c, gin.H{"event_id": c.Param("eventId"), "status": "pending"}, err)
 }
 func (h *SEPHandler) AdminEnterprises(c *gin.Context) {
-	v, e := h.svc.ListEnterprises(c.Request.Context(), 200)
+	cfg, err := h.adminIntegration(c)
+	if err != nil {
+		h.failure(c, err)
+		return
+	}
+	v, e := h.svc.ListEnterprises(c.Request.Context(), cfg.IntegrationID, 200)
 	h.send(c, v, e)
 }
 func (h *SEPHandler) AdminBillingBacklog(c *gin.Context) {
-	cfg, err := h.svc.Config(c.Request.Context())
+	cfg, err := h.adminIntegration(c)
 	if err != nil {
 		h.failure(c, err)
 		return
@@ -257,7 +268,7 @@ func (h *SEPHandler) AdminBillingBacklog(c *gin.Context) {
 	h.send(c, out, err)
 }
 func (h *SEPHandler) AdminEnterprise(c *gin.Context) {
-	cfg, e := h.svc.Config(c.Request.Context())
+	cfg, e := h.adminIntegration(c)
 	if e != nil {
 		h.failure(c, e)
 		return
@@ -290,7 +301,7 @@ func (h *SEPHandler) AdminEnterprise(c *gin.Context) {
 	h.send(c, gin.H{"enterprise": enterprise, "balance": balance, "bills": bills}, e)
 }
 func (h *SEPHandler) AdminLedger(c *gin.Context) {
-	cfg, e := h.svc.Config(c.Request.Context())
+	cfg, e := h.adminIntegration(c)
 	if e != nil {
 		h.failure(c, e)
 		return
@@ -303,4 +314,35 @@ func (h *SEPHandler) AdminLedger(c *gin.Context) {
 	}
 	v, e := h.svc.Ledger(c.Request.Context(), cfg.IntegrationID, c.Param("enterpriseId"), after, watermark, 100)
 	h.send(c, v, e)
+}
+
+func (h *SEPHandler) adminIntegration(c *gin.Context) (*service.SEPConfig, error) {
+	return h.svc.IntegrationConfig(c.Request.Context(), c.Query("integration_id"))
+}
+
+func (h *SEPHandler) AdminIntegrations(c *gin.Context) {
+	ctx := c.Request.Context()
+	if c.Request.Method == http.MethodPost {
+		var change service.SEPConfig
+		if h.decode(c, &change) {
+			h.send(c, &change, h.svc.CreateIntegration(ctx, &change))
+		}
+		return
+	}
+	v, err := h.svc.ListIntegrations(ctx)
+	h.send(c, v, err)
+}
+
+func (h *SEPHandler) AdminIntegration(c *gin.Context) {
+	ctx, id := c.Request.Context(), c.Param("integrationId")
+	if c.Request.Method == http.MethodPatch {
+		var patch service.SEPIntegrationPatch
+		if h.decode(c, &patch) {
+			v, err := h.svc.UpdateIntegration(ctx, id, patch)
+			h.send(c, v, err)
+		}
+		return
+	}
+	v, err := h.svc.IntegrationConfig(ctx, id)
+	h.send(c, v, err)
 }

@@ -26,6 +26,11 @@ export interface SEPEnterprise {
     masked_key: string;
   }[];
 }
+export interface SEPIntegrationSummary {
+  integration_id: string;
+  enabled: boolean;
+  legacy: boolean;
+}
 export interface SEPBalance {
   total_paid_cny: string;
   available_paid_cny: string;
@@ -65,8 +70,12 @@ export interface SEPLedger {
   has_more: boolean;
 }
 export const sepAPI = {
-  async events(id: string, after = '0') { return (await apiClient.get<SEPBalanceEvents>(`/admin/sep/enterprises/${encodeURIComponent(id)}/balance-events`, { params: { after_sequence: after } })).data },
-  async retryEvent(id: string) { return (await apiClient.post(`/admin/sep/balance-events/${encodeURIComponent(id)}/retry`)).data },
+  async integrations() { return (await apiClient.get<SEPIntegrationSummary[]>('/admin/sep/integrations')).data },
+  async integration(id: string) { return (await apiClient.get<SEPConfig>(`/admin/sep/integrations/${encodeURIComponent(id)}`)).data },
+  async createIntegration(config: SEPConfig) { return (await apiClient.post<SEPConfig>('/admin/sep/integrations', config)).data },
+  async updateIntegration(id: string, patch: Partial<Omit<SEPConfig, 'integration_id'>>) { return (await apiClient.patch<SEPConfig>(`/admin/sep/integrations/${encodeURIComponent(id)}`, patch)).data },
+  async events(id: string, after = '0', integration_id?: string) { return (await apiClient.get<SEPBalanceEvents>(`/admin/sep/enterprises/${encodeURIComponent(id)}/balance-events`, { params: { after_sequence: after, integration_id } })).data },
+  async retryEvent(id: string, integration_id?: string) { return (await apiClient.post(`/admin/sep/balance-events/${encodeURIComponent(id)}/retry`, undefined, { params: { integration_id } })).data },
   async eventSigningKey() { return (await apiClient.get<{ key_id: string; public_key: string; error?: string }>('/admin/sep/balance-events/signing-key')).data },
   async config() {
     return (await apiClient.get<SEPConfig>("/admin/sep/config")).data;
@@ -74,33 +83,33 @@ export const sepAPI = {
   async save(config: SEPConfig) {
     return (await apiClient.put<SEPConfig>("/admin/sep/config", config)).data;
   },
-  async enterprises() {
-    return (await apiClient.get<SEPEnterprise[]>("/admin/sep/enterprises"))
+  async enterprises(integration_id?: string) {
+    return (await apiClient.get<SEPEnterprise[]>("/admin/sep/enterprises", { params: { integration_id } }))
       .data;
   },
-  async detail(id: string) {
+  async detail(id: string, integration_id?: string) {
     return (
       await apiClient.get<{
         enterprise: SEPEnterprise;
         balance: SEPBalance;
         bills: SEPBill[];
-      }>(`/admin/sep/enterprises/${encodeURIComponent(id)}`)
+      }>(`/admin/sep/enterprises/${encodeURIComponent(id)}`, { params: { integration_id } })
     ).data;
   },
-  async update(id: string, status: string, groups: Record<string, number>) {
+  async update(id: string, status: string, groups: Record<string, number>, integration_id?: string) {
     return (
       await apiClient.put<{
         enterprise: SEPEnterprise;
         balance: SEPBalance;
         bills: SEPBill[];
-      }>(`/admin/sep/enterprises/${encodeURIComponent(id)}`, { status, groups })
+      }>(`/admin/sep/enterprises/${encodeURIComponent(id)}`, { status, groups }, { params: { integration_id } })
     ).data;
   },
-  async ledger(id: string, after = "0", snapshot = "0") {
+  async ledger(id: string, after = "0", snapshot = "0", integration_id?: string) {
     return (
       await apiClient.get<SEPLedger>(
         `/admin/sep/enterprises/${encodeURIComponent(id)}/ledger`,
-        { params: { after_sequence: after, snapshot_sequence: snapshot } },
+        { params: { after_sequence: after, snapshot_sequence: snapshot, integration_id } },
       )
     ).data;
   },
