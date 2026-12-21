@@ -15,8 +15,44 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
 )
+
+type sepIntegrationListSettings struct {
+	SettingRepository
+	raw string
+	err error
+}
+
+func (s sepIntegrationListSettings) GetValue(context.Context, string) (string, error) {
+	return s.raw, s.err
+}
+
+func TestSEPListIntegrations(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	s := &SEPService{db: db, settings: &SettingService{settingRepo: sepIntegrationListSettings{err: ErrSettingNotFound}}}
+	rows := func() *sqlmock.Rows { return sqlmock.NewRows([]string{"integration_id", "enabled"}) }
+
+	mock.ExpectQuery(`FROM sep_integrations ORDER BY integration_id`).WillReturnRows(rows())
+	entries, err := s.ListIntegrations(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []SEPIntegrationSummary{}, entries)
+
+	mock.ExpectQuery(`FROM sep_integrations ORDER BY integration_id`).WillReturnRows(rows().AddRow("sep-yuutong", false))
+	entries, err = s.ListIntegrations(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []SEPIntegrationSummary{{IntegrationID: "sep-yuutong"}}, entries)
+
+	s.settings.settingRepo = sepIntegrationListSettings{raw: `{"enabled":false}`}
+	mock.ExpectQuery(`FROM sep_integrations ORDER BY integration_id`).WillReturnRows(rows().AddRow("sep-yuutong", true))
+	entries, err = s.ListIntegrations(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []SEPIntegrationSummary{{Legacy: true}, {IntegrationID: "sep-yuutong", Enabled: true}}, entries)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
 
 func TestSEPMultipleIntegrationsPostgres(t *testing.T) {
 	s, db, settings := balanceTestService(t)

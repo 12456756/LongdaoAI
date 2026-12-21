@@ -4,7 +4,7 @@
       <header class="sep-heading">
         <div>
           <h1>SEP 企业对接</h1>
-          <span :class="['state', config.enabled ? 'on' : 'off']">{{
+          <span v-if="configReady" :class="['state', config.enabled ? 'on' : 'off']">{{
             config.enabled ? "已启用" : "未启用"
           }}</span>
         </div>
@@ -34,9 +34,9 @@
       <div class="mb-4 flex flex-wrap items-end gap-3">
         <label class="min-w-0">当前接入
           <select v-model="selectedIntegration" class="input" aria-label="当前 SEP 接入" :disabled="loading || saving" @change="load">
-            <option value="">正式 SEP</option>
+            <option :value="null" disabled>{{ integrations.length ? '请选择接入' : '暂无 SEP 接入' }}</option>
             <option v-if="selectedIntegration === newIntegration" :value="newIntegration">新接入</option>
-            <option v-for="entry in integrations.filter(item => !item.legacy)" :key="entry.integration_id" :value="entry.integration_id">{{ entry.integration_id }}{{ entry.enabled ? '' : '（未启用）' }}</option>
+            <option v-for="entry in integrations" :key="entry.legacy ? ':legacy' : entry.integration_id" :value="entry.legacy ? '' : entry.integration_id">{{ entry.integration_id || '未填写接入编号' }}{{ entry.enabled ? '' : '（未启用）' }}</option>
           </select>
         </label>
         <button type="button" class="btn btn-secondary" :disabled="loading || saving || selectedIntegration === newIntegration" @click="createNew">新增接入</button>
@@ -45,6 +45,7 @@
       <div v-if="loading" class="py-12 text-center text-gray-500">
         加载中...
       </div>
+      <p v-else-if="!configReady && !error" class="empty-state">{{ integrations.length ? '请选择接入' : '暂无 SEP 接入' }}</p>
       <form
         v-else-if="active === 'config' && configReady"
         class="sep-form"
@@ -398,7 +399,7 @@ const emptyConfig = (): SEPConfig => ({
 });
 const config = reactive<SEPConfig>(emptyConfig());
 const newIntegration = ':new';
-const selectedIntegration = ref('');
+const selectedIntegration = ref<string | null>(null);
 const integrations = ref<SEPIntegrationSummary[]>([]);
 const configReady = ref(false);
 const integrationScope = () => selectedIntegration.value || undefined;
@@ -497,17 +498,23 @@ async function load() {
   configReady.value = false;
   loading.value = true;
   try {
-    integrations.value = await sepAPI.integrations();
-    if (integrations.value.some(entry => entry.legacy && entry.integration_id === selectedIntegration.value)) selectedIntegration.value = '';
+    const [entries, g] = await Promise.all([sepAPI.integrations(), getAll()]);
+    integrations.value = entries;
+    groups.value = g;
+    const selected = entries.find(entry => entry.integration_id === selectedIntegration.value || (entry.legacy && selectedIntegration.value === ''));
+    const entry = selected ?? (entries.length === 1 ? entries[0] : undefined);
+    selectedIntegration.value = entry ? (entry.legacy ? '' : entry.integration_id) : null;
+    if (!entry) {
+      Object.assign(config, emptyConfig());
+      return;
+    }
     const scope = integrationScope();
-    const [c, g, e] = await Promise.all([
+    const [c, e] = await Promise.all([
       scope ? sepAPI.integration(scope) : sepAPI.config(),
-      getAll(),
       sepAPI.enterprises(scope),
     ]);
     Object.assign(config, emptyConfig(), c);
     integrationLocked.value = !!c.integration_id;
-    groups.value = g;
     enterprises.value = e;
     configReady.value = true;
   } catch (e) {
@@ -608,7 +615,18 @@ async function loadLedger(more: boolean) {
     error.value = extractApiErrorMessage(e, "读取流水失败");
   }
 }
-onMounted(async () => { if (typeof route.query.integration === 'string' && route.query.integration !== newIntegration) selectedIntegration.value = route.query.integration; await load(); if (configReady.value && typeof route.query.enterprise === 'string') { active.value = 'enterprises'; await openEnterprise(route.query.enterprise) } });
+onMounted(async () => {
+  const requestedScope = typeof route.query.integration === 'string' ? route.query.integration : '';
+  if (requestedScope !== newIntegration && (requestedScope || typeof route.query.enterprise === 'string')) {
+    selectedIntegration.value = requestedScope;
+  }
+  await load();
+  if (configReady.value && typeof route.query.enterprise === 'string' &&
+      (requestedScope === selectedIntegration.value || (requestedScope && requestedScope === config.integration_id))) {
+    active.value = 'enterprises';
+    await openEnterprise(route.query.enterprise);
+  }
+});
 </script>
 
 <style scoped>

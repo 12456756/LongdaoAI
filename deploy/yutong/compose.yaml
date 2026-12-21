@@ -1,0 +1,116 @@
+name: longdao-yutong
+
+x-runtime: &runtime
+  platform: linux/amd64
+  pull_policy: never
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "3"
+
+services:
+  app:
+    <<: *runtime
+    image: longdao-yutong/app:2026.12.16-1
+    cpus: 2.0
+    mem_limit: 2g
+    ports:
+      - "172.19.0.1:18190:8080"
+    volumes:
+      - ./app-data:/app/data
+      - ./video-inputs:/app/media/video-inputs
+    environment:
+      AUTO_SETUP: "true"
+      RUN_MODE: standard
+      SERVER_HOST: "0.0.0.0"
+      SERVER_PORT: "8080"
+      SERVER_MODE: release
+      SERVER_FRONTEND_URL: https://yutong.longdaoec.com
+      DATABASE_HOST: postgres
+      DATABASE_PORT: "5432"
+      DATABASE_USER: longdao_yutong
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?Run prepare.sh}
+      DATABASE_DBNAME: longdao_yutong
+      DATABASE_SSLMODE: disable
+      DATABASE_MAX_OPEN_CONNS: "30"
+      DATABASE_MAX_IDLE_CONNS: "5"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Run prepare.sh}
+      REDIS_POOL_SIZE: "32"
+      REDIS_MIN_IDLE_CONNS: "2"
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?Run prepare.sh}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Run prepare.sh}
+      JWT_SECRET: ${JWT_SECRET:?Run prepare.sh}
+      TOTP_ENCRYPTION_KEY: ${TOTP_ENCRYPTION_KEY:?Run prepare.sh}
+      SEP_EVENT_SIGNING_KEY_ID: yutong-events-v1
+      SEP_EVENT_SIGNING_PRIVATE_KEY: ${SEP_EVENT_SIGNING_PRIVATE_KEY:?Run prepare.sh}
+      SECURITY_URL_ALLOWLIST_ALLOW_INSECURE_HTTP: "false"
+      SECURITY_URL_ALLOWLIST_ALLOW_PRIVATE_HOSTS: "false"
+      TZ: Asia/Shanghai
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      data: {}
+      egress:
+        gw_priority: 10
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "5", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      start_period: 60s
+
+  postgres:
+    <<: *runtime
+    image: longdao-yutong/postgres:18.4
+    cpus: 1.5
+    mem_limit: 2g
+    environment:
+      POSTGRES_USER: longdao_yutong
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run prepare.sh}
+      POSTGRES_DB: longdao_yutong
+      PGDATA: /var/lib/postgresql/18/docker
+      TZ: Asia/Shanghai
+    volumes:
+      - ./postgres:/var/lib/postgresql
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "longdao_yutong", "-d", "longdao_yutong"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  redis:
+    <<: *runtime
+    image: longdao-yutong/redis:8
+    cpus: 0.5
+    mem_limit: 1g
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?Run prepare.sh}
+    command: ["sh", "-ec", "exec redis-server --appendonly yes --appendfsync everysec --requirepass \"$$REDISCLI_AUTH\""]
+    volumes:
+      - ./redis:/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+networks:
+  data:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.90.0/24
+  egress:
+    ipam:
+      config:
+        - subnet: 172.30.91.0/24

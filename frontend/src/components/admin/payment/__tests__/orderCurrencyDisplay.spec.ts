@@ -74,14 +74,16 @@ describe('admin order currency display', () => {
     expect(text).toContain('$25.00')
   })
 
-  it('uses order currency for pay_amount and USD for refundable balance amounts', () => {
+  it('defaults a yuan refund to the full payment amount and submits exact decimal text', async () => {
     const wrapper = mount(AdminRefundDialog, {
       props: {
         show: true,
         order: orderFactory({
-          currency: 'USD',
-          status: 'PARTIALLY_REFUNDED',
-          refund_amount: 20,
+          currency: 'CNY',
+          order_type: 'balance',
+          amount: 0.13986014,
+          pay_amount: 1,
+          refund_amount: 0,
         }),
         userBalance: 200,
       },
@@ -92,12 +94,18 @@ describe('admin order currency display', () => {
       },
     })
 
-    const text = wrapper.text()
-    expect(text).toContain('$108.00')
-    expect(text).toContain('$100.00')
-    expect(text).toContain('$20.00')
-    expect(text).toContain('$80.00')
-    expect(text).toContain('$200.00')
+    const input = wrapper.get<HTMLInputElement>('#refund-payment-amount')
+    expect(wrapper.text()).toContain('¥1.00')
+    expect(input.element.value).toBe('1.00')
+    await wrapper.get('form').trigger('submit')
+    await input.setValue('0.999')
+    await wrapper.get('form').trigger('submit')
+    await input.setValue('0.98')
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.emitted('confirm')?.map(([payload]) => payload)).toEqual([
+      expect.objectContaining({ payment_amount: '1.00' }),
+      expect.objectContaining({ payment_amount: '0.98' }),
+    ])
   })
 
   it('renders payment currency consistently in the shared order table', () => {

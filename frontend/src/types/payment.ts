@@ -102,6 +102,13 @@ export interface PaymentOrder {
   provider_instance_id?: string
 }
 
+export interface AdminRefundInput {
+  payment_amount: string
+  reason: string
+  deduct_balance: boolean
+  force: boolean
+}
+
 // ==================== Plans & Channels ====================
 
 export interface SubscriptionPlan {

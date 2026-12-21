@@ -47,10 +47,18 @@ func NewSEPService(db *sql.DB, settings *SettingService, groups GroupRepository,
 	return s
 }
 func (s *SEPService) Config(ctx context.Context) (*SEPConfig, error) {
+	c, err := s.storedLegacyConfig(ctx)
+	if c == nil && err == nil {
+		return &SEPConfig{legacyIntegration: true}, nil
+	}
+	return c, err
+}
+
+func (s *SEPService) storedLegacyConfig(ctx context.Context) (*SEPConfig, error) {
 	raw, err := s.settings.settingRepo.GetValue(ctx, SEPSettingKey)
 	if err != nil {
 		if errors.Is(err, ErrSettingNotFound) {
-			return &SEPConfig{legacyIntegration: true}, nil
+			return nil, nil
 		}
 		return nil, err
 	}

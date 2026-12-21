@@ -219,10 +219,11 @@ func sanitizeAdminPaymentOrderForResponse(order *dbent.PaymentOrder) *AdminPayme
 
 // AdminProcessRefundRequest is the request body for admin refund processing.
 type AdminProcessRefundRequest struct {
-	Amount        float64 `json:"amount"`
-	Reason        string  `json:"reason"`
-	Force         bool    `json:"force"`
-	DeductBalance bool    `json:"deduct_balance"`
+	Amount        *float64 `json:"amount"`
+	PaymentAmount *string  `json:"payment_amount"`
+	Reason        string   `json:"reason"`
+	Force         bool     `json:"force"`
+	DeductBalance bool     `json:"deduct_balance"`
 }
 
 // ProcessRefund processes a refund for an order (admin).
@@ -239,7 +240,15 @@ func (h *PaymentHandler) ProcessRefund(c *gin.Context) {
 		return
 	}
 
-	plan, earlyResult, err := h.paymentService.PrepareRefund(c.Request.Context(), orderID, req.Amount, req.Reason, req.Force, req.DeductBalance)
+	if req.Amount != nil && req.PaymentAmount != nil {
+		response.BadRequest(c, "Specify only one of amount or payment_amount")
+		return
+	}
+	var legacyAmount float64
+	if req.Amount != nil {
+		legacyAmount = *req.Amount
+	}
+	plan, earlyResult, err := h.paymentService.PrepareRefund(c.Request.Context(), orderID, legacyAmount, req.Reason, req.Force, req.DeductBalance, req.PaymentAmount)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

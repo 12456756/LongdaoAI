@@ -41,9 +41,9 @@
           <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.payAmount') }}</span>
           <span class="font-medium text-gray-900 dark:text-white">{{ paymentAmountSymbol }}{{ order?.pay_amount?.toFixed(2) }}</span>
         </div>
-        <div v-if="actuallyRefunded > 0" class="mt-1 flex justify-between text-sm">
+        <div class="mt-1 flex justify-between text-sm">
           <span class="text-gray-500 dark:text-gray-400">{{ t('payment.admin.alreadyRefunded') }}</span>
-          <span class="font-medium text-red-600 dark:text-red-400">{{ creditedAmountSymbol }}{{ actuallyRefunded.toFixed(2) }}</span>
+          <span class="font-medium text-gray-900 dark:text-white">{{ alreadyRefunded }}</span>
         </div>
       </div>
 
@@ -93,21 +93,21 @@
 
       <!-- Refund Amount -->
       <div>
-        <label class="input-label">{{ t('payment.admin.refundAmount') }}</label>
+        <label for="refund-payment-amount" class="input-label">{{ t('payment.admin.currentRefundPaymentAmount') }}</label>
         <div class="relative">
-          <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">{{ creditedAmountSymbol }}</span>
+          <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">{{ paymentAmountSymbol }}</span>
           <input
-            v-model.number="form.amount"
-            type="number"
-            step="0.01"
-            min="0.01"
-            :max="maxRefundable"
+            id="refund-payment-amount"
+            v-model="form.payment_amount"
+            type="text"
+            inputmode="decimal"
+            maxlength="22"
             class="input pl-7"
             required
           />
         </div>
         <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-          {{ t('payment.admin.maxRefundable') }}: {{ creditedAmountSymbol }}{{ maxRefundable.toFixed(2) }}
+          {{ t('payment.admin.maxRefundable') }}: {{ paymentAmountSymbol }}{{ maxRefundable.toFixed(paymentDigits) }}
         </p>
       </div>
 
@@ -153,7 +153,7 @@
         <button
           type="submit"
           form="refund-form"
-          :disabled="submitting || form.amount <= 0 || (requireForce && !form.force)"
+          :disabled="submitting || !validAmount || (requireForce && !form.force)"
           class="rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-red-500 focus:ring-offset-2 disabled:opacity-50 dark:focus:ring-offset-dark-800"
         >
           {{ submitting ? t('common.processing') : t('payment.admin.confirmRefund') }}
@@ -167,9 +167,9 @@
 import { reactive, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
-import type { PaymentOrder } from '@/types/payment'
+import type { AdminRefundInput, PaymentOrder } from '@/types/payment'
 import { formatOrderDateTime } from '@/components/payment/orderUtils'
-import { currencySymbol } from '@/components/payment/currency'
+import { currencySymbol, normalizePaymentCurrency, paymentCurrencyFractionDigits } from '@/components/payment/currency'
 
 const { t } = useI18n()
 
@@ -183,33 +183,36 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (e: 'confirm', data: { amount: number; reason: string; deduct_balance: boolean; force: boolean }): void
+  (e: 'confirm', data: AdminRefundInput): void
   (e: 'cancel'): void
 }>()
 
 const creditedAmountSymbol = currencySymbol('USD')
 
-const paymentAmountSymbol = computed(() => currencySymbol(props.order?.currency))
+const paymentCurrency = computed(() => normalizePaymentCurrency(props.order?.currency))
+const paymentAmountSymbol = computed(() => currencySymbol(paymentCurrency.value))
+const paymentDigits = computed(() => paymentCurrencyFractionDigits(paymentCurrency.value))
 
 const form = reactive({
-  amount: 0,
+  payment_amount: '',
   reason: '',
   deduct_balance: true,
   force: false,
 })
 
-// In REFUND_REQUESTED / REFUND_PENDING status, refund_amount is requested/pending, not actually refunded.
-// Only PARTIALLY_REFUNDED / REFUNDED have real refund amounts.
-const actuallyRefunded = computed(() => {
-  if (!props.order) return 0
-  const s = props.order.status
-  if (s === 'PARTIALLY_REFUNDED' || s === 'REFUNDED') return props.order.refund_amount || 0
-  return 0
-})
-
-const maxRefundable = computed(() => {
-  if (!props.order) return 0
-  return props.order.amount - actuallyRefunded.value
+const maxRefundable = computed(() =>
+  props.order && ['COMPLETED', 'REFUND_REQUESTED', 'REFUND_FAILED'].includes(props.order.status)
+    ? props.order.pay_amount
+    : 0,
+)
+const alreadyRefunded = computed(() =>
+  maxRefundable.value > 0 ? paymentAmountSymbol.value + (0).toFixed(paymentDigits.value) : '—',
+)
+const validAmount = computed(() => {
+  const raw = form.payment_amount.trim()
+  const fraction = raw.split('.')[1] ?? ''
+  return /^\d{1,18}(\.\d{1,3})?$/.test(raw) && fraction.length <= paymentDigits.value &&
+    Number(raw) > 0 && Number(raw) <= maxRefundable.value
 })
 
 const balanceInsufficient = computed(() => {
@@ -217,27 +220,22 @@ const balanceInsufficient = computed(() => {
   return props.userBalance < props.order.amount
 })
 
-watch(() => props.show, (val) => {
+watch(() => [props.show, props.order] as const, ([val]) => {
   if (val && props.order) {
-    // For REFUND_REQUESTED, pre-fill with the requested amount
-    if (props.order.status === 'REFUND_REQUESTED' && props.order.refund_amount) {
-      form.amount = props.order.refund_amount
-    } else {
-      form.amount = maxRefundable.value
-    }
+    form.payment_amount = maxRefundable.value > 0 ? maxRefundable.value.toFixed(paymentDigits.value) : ''
     form.reason = props.order.refund_request_reason || ''
     form.deduct_balance = true
     form.force = false
   }
-})
+}, { immediate: true })
 
 function formatDateTime(dateStr: string): string {
   return formatOrderDateTime(dateStr)
 }
 
 function handleSubmit() {
-  if (form.amount <= 0 || form.amount > maxRefundable.value) return
+  if (props.submitting || !validAmount.value) return
   if (props.requireForce && !form.force) return
-  emit('confirm', { ...form })
+  emit('confirm', { ...form, payment_amount: form.payment_amount.trim() })
 }
 </script>

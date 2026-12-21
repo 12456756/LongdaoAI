@@ -112,7 +112,7 @@ func TestPrepareRefundRejectsLegacyGuessedProviderInstance(t *testing.T) {
 		entClient: client,
 	}
 
-	plan, result, err := svc.PrepareRefund(ctx, order.ID, 0, "", false, false)
+	plan, result, err := svc.PrepareRefund(ctx, order.ID, 0, "", false, false, nil)
 	require.Nil(t, plan)
 	require.Nil(t, result)
 	require.Error(t, err)
@@ -201,6 +201,56 @@ func TestFormatGatewayRefundAmountUsesOrderCurrency(t *testing.T) {
 	}
 
 	require.Equal(t, "12.345", formatGatewayRefundAmount(12.345, order))
+}
+
+func TestPaymentCurrencyRefundDispatchUsesExactAmount(t *testing.T) {
+	for _, tc := range []struct {
+		input  string
+		deduct float64
+		status string
+	}{
+		{"1.00", 0.13986014, OrderStatusRefunded},
+		{"0.98", 0.13706294, OrderStatusPartiallyRefunded},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			ctx := t.Context()
+			client := newPaymentConfigServiceTestClient(t)
+			order := createPendingRefundOrderForTest(t, ctx, client, "exact-refund-"+tc.input)
+			order, err := client.PaymentOrder.UpdateOneID(order.ID).
+				SetAmount(0.13986014).SetPayAmount(1).SetStatus(OrderStatusCompleted).SetRefundAmount(0).Save(ctx)
+			require.NoError(t, err)
+			prov := &refundQueryProviderTestDouble{refundResponse: &payment.RefundResponse{Status: payment.ProviderStatusSuccess}}
+			t.Cleanup(replacePaymentProviderFactoryForTest(t, prov))
+			svc := &PaymentService{entClient: client, loadBalancer: &captureLoadBalancer{}}
+			for input, reason := range map[string]string{"0.999": "INVALID_REFUND_PAYMENT_AMOUNT", "1.01": "REFUND_PAYMENT_AMOUNT_EXCEEDED"} {
+				_, _, err := svc.PrepareRefund(ctx, order.ID, 0, "", false, false, &input)
+				require.Equal(t, reason, infraerrors.Reason(err))
+			}
+
+			plan, early, err := svc.PrepareRefund(ctx, order.ID, 0, "", false, false, &tc.input)
+			require.NoError(t, err)
+			require.Nil(t, early)
+			require.Equal(t, tc.deduct, plan.RefundAmount)
+			result, err := svc.ExecuteRefund(ctx, plan)
+			require.NoError(t, err)
+			require.True(t, result.Success)
+			require.Equal(t, tc.input, prov.submittedAmount)
+			require.Equal(t, tc.status, client.PaymentOrder.GetX(ctx, order.ID).Status)
+		})
+	}
+}
+
+func TestExecuteRefundWithMissingTradeNumberDoesNotChangeOrder(t *testing.T) {
+	ctx := t.Context()
+	client := newPaymentConfigServiceTestClient(t)
+	order := createPendingRefundOrderForTest(t, ctx, client, "missing-refund-trade")
+	order, err := client.PaymentOrder.UpdateOneID(order.ID).
+		SetPaymentTradeNo(" ").SetStatus(OrderStatusCompleted).Save(ctx)
+	require.NoError(t, err)
+	svc := &PaymentService{entClient: client}
+	_, err = svc.ExecuteRefund(ctx, &RefundPlan{OrderID: order.ID, Order: order})
+	require.Equal(t, "REFUND_TRADE_NUMBER_MISSING", infraerrors.Reason(err))
+	require.Equal(t, OrderStatusCompleted, client.PaymentOrder.GetX(ctx, order.ID).Status)
 }
 
 func TestValidateRefundProviderResponseAcceptsPending(t *testing.T) {
@@ -503,7 +553,13 @@ func (refundProviderTestDouble) Refund(context.Context, payment.RefundRequest) (
 
 type refundQueryProviderTestDouble struct {
 	refundProviderTestDouble
-	refundResponse *payment.RefundResponse
+	refundResponse  *payment.RefundResponse
+	submittedAmount string
+}
+
+func (p *refundQueryProviderTestDouble) Refund(_ context.Context, req payment.RefundRequest) (*payment.RefundResponse, error) {
+	p.submittedAmount = req.Amount
+	return p.refundResponse, nil
 }
 
 func (p *refundQueryProviderTestDouble) QueryRefund(context.Context, payment.RefundQueryRequest) (*payment.RefundResponse, error) {

@@ -5,6 +5,7 @@
 
 import { apiClient } from '../client'
 import type {
+  AdminRefundInput,
   DashboardStats,
   PaymentOrder,
   PaymentChannel,
@@ -113,7 +114,7 @@ export const adminPaymentAPI = {
   },
 
   /** Process a refund */
-  refundOrder(id: number, data: { amount: number; reason: string; deduct_balance?: boolean; force?: boolean }) {
+  refundOrder(id: number, data: AdminRefundInput) {
     return apiClient.post<RefundResult>(`/admin/payment/orders/${id}/refund`, data)
   },
 

@@ -1,0 +1,10 @@
+[Unit]
+Description=Longdao load test loopback proxy
+Requires=longdao-loadtest.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 172.30.83.10:8080
+DynamicUser=yes
+NoNewPrivileges=yes
+MemoryMax=64M
+CPUQuota=25%

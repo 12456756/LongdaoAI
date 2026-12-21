@@ -206,12 +206,15 @@ func (s *PaymentService) validateRefundRequest(ctx context.Context, oid, uid int
 	return o, nil
 }
 
-func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float64, reason string, force, deduct bool) (*RefundPlan, *RefundResult, error) {
+func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float64, reason string, force, deduct bool, paymentAmount *string) (*RefundPlan, *RefundResult, error) {
 	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
 	if err != nil {
 		return nil, nil, infraerrors.NotFound("NOT_FOUND", "order not found")
 	}
-	ok := []string{OrderStatusCompleted, OrderStatusRefundRequested, OrderStatusRefundPending, OrderStatusRefundFailed}
+	if o.Status == OrderStatusRefundPending {
+		return nil, nil, infraerrors.Conflict("REFUND_AWAITING_CONFIRMATION", "query the existing pending refund before submitting another")
+	}
+	ok := []string{OrderStatusCompleted, OrderStatusRefundRequested, OrderStatusRefundFailed}
 	if !psSliceContains(ok, o.Status) {
 		return nil, nil, infraerrors.BadRequest("INVALID_STATUS", "order status does not allow refund")
 	}
@@ -228,17 +231,28 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 	if !inst.RefundEnabled {
 		return nil, nil, infraerrors.Forbidden("REFUND_DISABLED", "refund is not enabled for this provider")
 	}
-	if math.IsNaN(amt) || math.IsInf(amt, 0) {
-		return nil, nil, infraerrors.BadRequest("INVALID_AMOUNT", "invalid refund amount")
-	}
-	if amt <= 0 {
-		amt = o.Amount
-	}
 	orderCurrency := PaymentOrderCurrency(o)
-	if amt > o.Amount {
-		return nil, nil, infraerrors.BadRequest("REFUND_AMOUNT_EXCEEDED", "refund amount exceeds recharge")
+	var ga float64
+	if paymentAmount != nil {
+		ga, amt, err = paymentCurrencyRefundAmounts(o, *paymentAmount, orderCurrency)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if math.IsNaN(amt) || math.IsInf(amt, 0) {
+			return nil, nil, infraerrors.BadRequest("INVALID_AMOUNT", "invalid refund amount")
+		}
+		if amt <= 0 {
+			amt = o.Amount
+		}
+		if amt > o.Amount {
+			return nil, nil, infraerrors.BadRequest("REFUND_AMOUNT_EXCEEDED", "refund amount exceeds recharge")
+		}
+		ga = calculateGatewayRefundAmount(o.Amount, o.PayAmount, amt, orderCurrency)
 	}
-	ga := calculateGatewayRefundAmount(o.Amount, o.PayAmount, amt, orderCurrency)
+	if err := checkRefundTradeNumber(o); err != nil {
+		return nil, nil, err
+	}
 	rr := strings.TrimSpace(reason)
 	if rr == "" && o.RefundRequestReason != nil {
 		rr = *o.RefundRequestReason
@@ -246,7 +260,7 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 	if rr == "" {
 		rr = fmt.Sprintf("refund order:%d", o.ID)
 	}
-	p := &RefundPlan{OrderID: oid, Order: o, RefundAmount: amt, GatewayAmount: ga, Reason: rr, Force: force, DeductBalance: deduct, DeductionType: payment.DeductionTypeNone}
+	p := &RefundPlan{OrderID: oid, Order: o, RefundAmount: amt, GatewayAmount: ga, FromPaymentAmount: paymentAmount != nil, Reason: rr, Force: force, DeductBalance: deduct, DeductionType: payment.DeductionTypeNone}
 	if accounting, ok := s.userRepo.(SEPAccountAccounting); ok {
 		b, err := accounting.SEPAccountBalance(ctx, o.UserID)
 		if err != nil {
@@ -260,8 +274,7 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 			if err != nil {
 				return nil, nil, err
 			}
-			full, _ := decimal.NewFromString(credit)
-			p.SEPRefundCNY = full.Mul(decimal.NewFromFloat(amt)).Div(decimal.NewFromFloat(o.Amount)).Round(6).StringFixed(6)
+			p.SEPRefundCNY = sepRefundDeductionAmount(p, credit, paymentAmount != nil)
 			p.DeductionType = payment.DeductionTypeBalance
 			p.BalanceToDeduct = amt
 			return p, nil, nil
@@ -302,14 +315,17 @@ func (s *PaymentService) prepDeduct(ctx context.Context, o *dbent.PaymentOrder, 
 }
 
 func (s *PaymentService) ExecuteRefund(ctx context.Context, p *RefundPlan) (*RefundResult, error) {
-	c, err := s.entClient.PaymentOrder.Update().Where(paymentorder.IDEQ(p.OrderID), paymentorder.StatusIn(OrderStatusCompleted, OrderStatusRefundRequested, OrderStatusRefundPending, OrderStatusRefundFailed)).SetStatus(OrderStatusRefunding).Save(ctx)
+	if err := checkRefundTradeNumber(p.Order); err != nil {
+		return nil, err
+	}
+	c, err := s.entClient.PaymentOrder.Update().Where(paymentorder.IDEQ(p.OrderID), paymentorder.StatusIn(OrderStatusCompleted, OrderStatusRefundRequested, OrderStatusRefundFailed), paymentorder.StatusEQ(p.Order.Status)).SetStatus(OrderStatusRefunding).Save(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("lock: %w", err)
 	}
 	if c == 0 {
 		return nil, infraerrors.Conflict("CONFLICT", "order status changed")
 	}
-	if p.DeductionType == payment.DeductionTypeBalance && p.BalanceToDeduct > 0 {
+	if p.DeductionType == payment.DeductionTypeBalance && (p.BalanceToDeduct > 0 || p.SEPRefundCNY != "") {
 		// Skip balance deduction on retry if previous attempt already deducted
 		// but failed to roll back (REFUND_ROLLBACK_FAILED in audit log).
 		if p.SEPRefundCNY != "" {
@@ -360,10 +376,16 @@ func (s *PaymentService) ExecuteRefund(ctx context.Context, p *RefundPlan) (*Ref
 	return s.finishRefund(ctx, p, resp)
 }
 
+func checkRefundTradeNumber(order *dbent.PaymentOrder) error {
+	if strings.TrimSpace(order.PaymentTradeNo) == "" {
+		return infraerrors.BadRequest("REFUND_TRADE_NUMBER_MISSING", "original payment trade number is missing; no refund was sent")
+	}
+	return nil
+}
+
 func (s *PaymentService) gwRefund(ctx context.Context, p *RefundPlan) (*payment.RefundResponse, error) {
-	if p.Order.PaymentTradeNo == "" {
-		s.writeAuditLog(ctx, p.Order.ID, "REFUND_NO_TRADE_NO", "admin", map[string]any{"detail": "skipped"})
-		return &payment.RefundResponse{Status: payment.ProviderStatusSuccess}, nil
+	if err := checkRefundTradeNumber(p.Order); err != nil {
+		return nil, err
 	}
 
 	// Use the exact provider instance that created this order, not a random one
@@ -458,12 +480,21 @@ func (s *PaymentService) QueryAndFinalizeRefund(ctx context.Context, oid int64) 
 	}
 
 	pendingDetail := s.latestRefundPendingDetail(ctx, oid)
+	plan := s.refundFinalizePlan(o)
+	if pendingDetail.PaymentAmount != "" {
+		amount, _, err := paymentCurrencyRefundAmounts(o, pendingDetail.PaymentAmount, PaymentOrderCurrency(o))
+		if err != nil {
+			return nil, infraerrors.Conflict("REFUND_PAYMENT_AMOUNT_INVALID", "the original refund payment amount cannot be verified")
+		}
+		plan.GatewayAmount = amount
+		plan.FromPaymentAmount = true
+	}
 	finishProviderCall := servertiming.ObserveDependency(ctx, "payment")
 	resp, err := queryProvider.QueryRefund(ctx, payment.RefundQueryRequest{
 		TradeNo:  o.PaymentTradeNo,
 		OrderID:  o.OutTradeNo,
 		RefundID: pendingDetail.RefundID,
-		Amount:   formatGatewayRefundAmount(o.RefundAmount, o),
+		Amount:   formatGatewayRefundAmount(plan.GatewayAmount, o),
 	})
 	finishProviderCall()
 	if err != nil {
@@ -473,7 +504,6 @@ func (s *PaymentService) QueryAndFinalizeRefund(ctx context.Context, oid int64) 
 		return s.finalizeRefundFailed(ctx, o, err)
 	}
 
-	plan := s.refundFinalizePlan(o)
 	if !pendingDetail.DeductionRollbackOK {
 		plan.BalanceToDeduct = 0
 		plan.SubDaysToDeduct = 0
@@ -520,6 +550,15 @@ func (s *PaymentService) refundFinalizePlan(o *dbent.PaymentOrder) *RefundPlan {
 	}
 }
 
+func sepRefundDeductionAmount(p *RefundPlan, credit string, fromPaymentAmount bool) string {
+	refund, original := p.RefundAmount, p.Order.Amount
+	if fromPaymentAmount {
+		refund, original = p.GatewayAmount, p.Order.PayAmount
+	}
+	full, _ := decimal.NewFromString(credit)
+	return full.Mul(decimal.NewFromFloat(refund)).DivRound(decimal.NewFromFloat(original), 6).StringFixed(6)
+}
+
 func (s *PaymentService) applyRefundFinalDeduction(ctx context.Context, p *RefundPlan) error {
 	if accounting, ok := s.userRepo.(SEPAccountAccounting); ok && p.Order.OrderType == payment.OrderTypeBalance {
 		b, err := accounting.SEPAccountBalance(ctx, p.Order.UserID)
@@ -531,8 +570,7 @@ func (s *PaymentService) applyRefundFinalDeduction(ctx context.Context, p *Refun
 			if err != nil {
 				return err
 			}
-			full, _ := decimal.NewFromString(credit)
-			amount := full.Mul(decimal.NewFromFloat(p.RefundAmount)).Div(decimal.NewFromFloat(p.Order.Amount)).Round(6).StringFixed(6)
+			amount := sepRefundDeductionAmount(p, credit, p.FromPaymentAmount)
 			if _, err = accounting.SEPRefundBalance(ctx, p.OrderID, "deduct", amount); err != nil {
 				return SEPAdminBalanceError(err)
 			}
@@ -578,6 +616,7 @@ func (s *PaymentService) finalizeRefundFailed(ctx context.Context, o *dbent.Paym
 
 type refundPendingAuditDetail struct {
 	RefundID            string `json:"refundID"`
+	PaymentAmount       string `json:"paymentAmount"`
 	DeductionRollbackOK bool   `json:"deductionRollbackOK"`
 }
 
@@ -622,7 +661,7 @@ func (s *PaymentService) handleGwFail(ctx context.Context, p *RefundPlan, gErr e
 
 func (s *PaymentService) markRefundOk(ctx context.Context, p *RefundPlan) (*RefundResult, error) {
 	fs := OrderStatusRefunded
-	if p.RefundAmount < p.Order.Amount {
+	if p.GatewayAmount < p.Order.PayAmount {
 		fs = OrderStatusPartiallyRefunded
 	}
 	now := time.Now()
@@ -630,7 +669,7 @@ func (s *PaymentService) markRefundOk(ctx context.Context, p *RefundPlan) (*Refu
 	if err != nil {
 		return nil, fmt.Errorf("mark refund: %w", err)
 	}
-	s.writeAuditLog(ctx, p.OrderID, "REFUND_SUCCESS", "admin", map[string]any{"refundAmount": p.RefundAmount, "reason": p.Reason, "balanceDeducted": p.BalanceToDeduct, "force": p.Force})
+	s.writeAuditLog(ctx, p.OrderID, "REFUND_SUCCESS", "admin", map[string]any{"refundAmount": p.RefundAmount, "paymentAmount": formatGatewayRefundAmount(p.GatewayAmount, p.Order), "currency": PaymentOrderCurrency(p.Order), "reason": p.Reason, "balanceDeducted": p.BalanceToDeduct, "force": p.Force})
 	return &RefundResult{Success: true, BalanceDeducted: p.BalanceToDeduct, SubDaysDeducted: p.SubDaysToDeduct}, nil
 }
 
@@ -669,6 +708,9 @@ func (s *PaymentService) markRefundPending(ctx context.Context, p *RefundPlan, r
 		"balanceRolledBack":   balanceDeducted,
 		"subDaysRolledBack":   subDaysDeducted,
 		"deductionRollbackOK": rollbackOK,
+	}
+	if p.FromPaymentAmount {
+		detail["paymentAmount"] = formatGatewayRefundAmount(p.GatewayAmount, p.Order)
 	}
 	s.writeAuditLog(ctx, p.OrderID, "REFUND_PENDING", "admin", detail)
 

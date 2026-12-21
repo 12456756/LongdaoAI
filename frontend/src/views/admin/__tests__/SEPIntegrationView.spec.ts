@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import SEPIntegrationView from '../SEPIntegrationView.vue'
 
-const api = vi.hoisted(() => ({ config: vi.fn(), save: vi.fn(), enterprises: vi.fn(), detail: vi.fn(), update: vi.fn(), ledger: vi.fn(), groups: vi.fn(), events: vi.fn(), retryEvent: vi.fn(), eventSigningKey: vi.fn(), integrations: vi.fn(), integration: vi.fn(), updateIntegration: vi.fn() }))
+const api = vi.hoisted(() => ({ config: vi.fn(), save: vi.fn(), enterprises: vi.fn(), detail: vi.fn(), update: vi.fn(), ledger: vi.fn(), groups: vi.fn(), events: vi.fn(), retryEvent: vi.fn(), eventSigningKey: vi.fn(), integrations: vi.fn(), integration: vi.fn(), updateIntegration: vi.fn(), createIntegration: vi.fn() }))
 vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }) }))
 vi.mock('@/api/admin/sep', () => ({ sepAPI: api }))
 vi.mock('@/api/admin/groups', () => ({ getAll: api.groups, default: { getAll: api.groups } }))
@@ -36,6 +36,40 @@ describe('SEP integration administration', () => {
     await wrapper.findAll('button').find(b => b.text() === '刷新')!.trigger('click'); await flushPromises()
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
+  it('loads the only saved customer even when disabled', async () => {
+    const customer = { integration_id: 'sep-yuutong', enabled: false, legacy: false }
+    api.integrations.mockResolvedValue([customer])
+    api.integration.mockResolvedValue(customer)
+    const wrapper = render(); await flushPromises()
+    expect(wrapper.get('select[aria-label="当前 SEP 接入"] option:checked').text()).toBe('sep-yuutong（未启用）')
+    expect(api.enterprises).toHaveBeenCalledWith('sep-yuutong')
+    expect(api.config).not.toHaveBeenCalled()
+  })
+  it('offers creation without loading an unsaved legacy config', async () => {
+    api.integrations.mockResolvedValue([])
+    const wrapper = render(); await flushPromises()
+    expect(wrapper.text()).toContain('暂无 SEP 接入')
+    expect(wrapper.find('form').exists()).toBe(false)
+    expect(api.config).not.toHaveBeenCalled()
+    expect(api.enterprises).not.toHaveBeenCalled()
+    await wrapper.findAll('button').find(b => b.text() === '新增接入')!.trigger('click')
+    expect(wrapper.get('form').find('select[aria-label="对话 Key"]').exists()).toBe(true)
+    const customer = { integration_id: 'first-sep', enabled: false, legacy: false }
+    api.createIntegration.mockResolvedValue(customer)
+    api.integrations.mockResolvedValue([customer])
+    await wrapper.get('form').trigger('submit.prevent'); await flushPromises()
+    expect(api.createIntegration).toHaveBeenCalled()
+    expect(wrapper.get('select[aria-label="当前 SEP 接入"] option:checked').text()).toBe('first-sep（未启用）')
+  })
+  it('keeps a saved legacy config editable before it has an integration ID', async () => {
+    api.integrations.mockResolvedValue([{ integration_id: '', enabled: false, legacy: true }])
+    api.config.mockResolvedValue({ integration_id: '', enabled: false })
+    const wrapper = render(); await flushPromises()
+    expect(wrapper.get('select[aria-label="当前 SEP 接入"] option:checked').text()).toContain('未填写接入编号')
+    await wrapper.get('form').trigger('submit.prevent'); await flushPromises()
+    expect(api.save).toHaveBeenCalled()
+    expect(api.updateIntegration).not.toHaveBeenCalled()
+  })
   it('keeps empty enterprise state explicit', async () => {
     const wrapper = render(); await flushPromises()
     await wrapper.get('[role="tablist"]').findAll('button')[1].trigger('click')
@@ -62,6 +96,8 @@ describe('SEP integration administration', () => {
     api.integration.mockResolvedValue(customer)
     api.updateIntegration.mockResolvedValue({ ...customer, enabled: false })
     const wrapper = render(); await flushPromises()
+    expect(wrapper.get('select[aria-label="当前 SEP 接入"] option:checked').text()).toBe('请选择接入')
+    expect(api.config).not.toHaveBeenCalled()
     await wrapper.get('select[aria-label="当前 SEP 接入"]').setValue('customer-a'); await flushPromises()
     expect(api.enterprises).toHaveBeenLastCalledWith('customer-a')
     await wrapper.findAll('button').find(b => b.text() === '停用接入')!.trigger('click'); await flushPromises()

@@ -70,7 +70,7 @@ func readSEPIntegration(row interface{ Scan(...any) error }) (*SEPConfig, error)
 }
 
 func (s *SEPService) ListIntegrations(ctx context.Context) ([]SEPIntegrationSummary, error) {
-	legacy, err := s.Config(ctx)
+	legacy, err := s.storedLegacyConfig(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -79,7 +79,10 @@ func (s *SEPService) ListIntegrations(ctx context.Context) ([]SEPIntegrationSumm
 		return nil, err
 	}
 	defer rows.Close()
-	out := []SEPIntegrationSummary{{IntegrationID: legacy.IntegrationID, Enabled: legacy.Enabled, Legacy: true}}
+	out := []SEPIntegrationSummary{}
+	if legacy != nil {
+		out = append(out, SEPIntegrationSummary{IntegrationID: legacy.IntegrationID, Enabled: legacy.Enabled, Legacy: true})
+	}
 	for rows.Next() {
 		var c SEPIntegrationSummary
 		if err = rows.Scan(&c.IntegrationID, &c.Enabled); err != nil {
