@@ -36,6 +36,7 @@ var videoAssetPattern = regexp.MustCompile(`^vref_[a-f0-9]{32}$`)
 type videoReferenceRuntime struct {
 	cfg               config.VideoLegacyConfig
 	store             VideoStateStore
+	objects           *mediaReferenceStorage
 	uploads           chan struct{}
 	downloads         chan struct{}
 	cancel            context.CancelFunc
@@ -95,6 +96,9 @@ func (s *OpenAIGatewayService) videoReferences() (*videoReferenceRuntime, error)
 			return
 		}
 		s.videoReferenceRuntime, s.videoReferenceErr = newVideoReferenceRuntime(s.cfg.VideoLegacy, store)
+		if s.videoReferenceRuntime != nil {
+			s.videoReferenceRuntime.objects = s.mediaReferences()
+		}
 	})
 	return s.videoReferenceRuntime, s.videoReferenceErr
 }
@@ -165,17 +169,19 @@ func (r *videoReferenceRuntime) saveBatch(ctx context.Context, key *APIKey, imag
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	unlock, err := videoDiskLock(ctx, r.cfg.ReferenceDir)
-	if err != nil {
-		return nil, videoError(503, "video_reference_storage_error", "Lock reference storage: "+err.Error())
-	}
-	defer unlock()
-	var required int64
-	for _, image := range images {
-		required += image.size + 4096
-	}
-	if err := r.checkReferenceCapacity(ctx, required); err != nil {
-		return nil, err
+	if r.objects == nil {
+		unlock, err := videoDiskLock(ctx, r.cfg.ReferenceDir)
+		if err != nil {
+			return nil, videoError(503, "video_reference_storage_error", "Lock reference storage: "+err.Error())
+		}
+		defer unlock()
+		var required int64
+		for _, image := range images {
+			required += image.size + 4096
+		}
+		if err := r.checkReferenceCapacity(ctx, required); err != nil {
+			return nil, err
+		}
 	}
 	now := r.now().UTC()
 	for _, image := range images {
@@ -229,6 +235,12 @@ func (r *videoReferenceRuntime) removeReferences(references []*VideoReference) {
 		if err := r.store.VideoDeleteReference(ctx, ref.AssetID); err != nil {
 			slog.Warn("video_reference.rollback_redis_failed", "asset_id", ref.AssetID, "reason", err.Error())
 		}
+		if ref.ObjectKey != "" {
+			if r.objects != nil {
+				r.objects.remove(ctx, ref.ObjectKey)
+			}
+			continue
+		}
 		if err := os.RemoveAll(filepath.Join(r.cfg.ReferenceDir, filepath.Dir(filepath.FromSlash(ref.RelativePath)))); err != nil {
 			slog.Warn("video_reference.rollback_file_failed", "asset_id", ref.AssetID, "reason", err.Error())
 		}
@@ -246,6 +258,9 @@ func (r *videoReferenceRuntime) saveImage(ctx context.Context, key *APIKey, imag
 
 func (r *videoReferenceRuntime) saveReferenceFile(ctx context.Context, key *APIKey, file videoReferenceInput, now time.Time, video bool) (*VideoReference, error) {
 	asset := "vref_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if r.objects != nil {
+		return r.saveReferenceObject(ctx, key, asset, file, now, video)
+	}
 	parent := filepath.Join(r.cfg.ReferenceDir, now.Format("2006/01/02"))
 	if err := os.MkdirAll(parent, 0700); err != nil {
 		return nil, fmt.Errorf("create video reference date directory: %w", err)

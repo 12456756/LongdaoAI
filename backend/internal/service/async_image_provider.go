@@ -373,6 +373,14 @@ func (s *OpenAIGatewayService) SubmitAsyncImage(ctx context.Context, c *gin.Cont
 		}
 	}
 	if err == nil {
+		if storage := s.mediaReferences(); storage != nil && parsed.IsEdits() {
+			payload, err = storage.stageAsyncImages(ctx, payload)
+			if err != nil {
+				err = imageLocalError(503, "image_reference_storage_error", "Prepare reference images for upstream: "+err.Error())
+			}
+		}
+	}
+	if err == nil {
 		err = s.registerAsyncImageBilling(ctx, record)
 	}
 	if err == nil {

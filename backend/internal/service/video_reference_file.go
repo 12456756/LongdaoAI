@@ -228,6 +228,18 @@ func (s *OpenAIGatewayService) resolveVideoReferenceFiles(ctx context.Context, k
 			return nil, nil, videoError(410, "video_reference_expired", "Reference video expired. Upload it again.")
 		}
 		extension := filepath.Ext(ref.RelativePath)
+		if ref.ObjectKey != "" {
+			if ref.AssetID != id || ref.SchemaVersion != 1 || r.objects == nil || videoFileMimeType(extension) == "" || videoFileMimeType(extension) != ref.MimeType || ref.ObjectKey != "video-files/"+id+extension {
+				return nil, nil, referenceStorageError("Validate stored reference video", fmt.Errorf("reference %s is unavailable", id))
+			}
+			url, signErr := r.objects.url(ctx, ref.ObjectKey, time.Unix(ref.ExpiresAt, 0))
+			if signErr != nil {
+				return nil, nil, referenceStorageError("Sign stored reference video", signErr)
+			}
+			resolved[i].VideoURL = &videoContentURL{URL: url}
+			assets = append(assets, id)
+			continue
+		}
 		if ref.AssetID != id || ref.SchemaVersion != 1 || ref.ReadUntil <= ref.ExpiresAt || videoFileMimeType(extension) == "" || videoFileMimeType(extension) != ref.MimeType {
 			return nil, nil, referenceStorageError("Validate reference video metadata", fmt.Errorf("invalid saved video reference metadata for %s", id))
 		}

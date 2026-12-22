@@ -97,6 +97,7 @@ type Config struct {
 	BatchImage              BatchImageConfig              `mapstructure:"batch_image"`
 	ImageStorage            ImageStorageConfig            `mapstructure:"image_storage"`
 	VideoLegacy             VideoLegacyConfig             `mapstructure:"video_legacy"`
+	MediaReferenceStorage   MediaReferenceStorageConfig   `mapstructure:"media_reference_storage"`
 }
 
 type LogConfig struct {
@@ -1923,6 +1924,7 @@ func setDefaults() {
 	// Image storage (async image task result offload to S3-compatible object storage)
 	viper.SetDefault("image_storage.enabled", false)
 	setVideoLegacyDefaults()
+	setMediaReferenceStorageDefaults()
 	viper.SetDefault("image_storage.region", "auto")
 	viper.SetDefault("image_storage.prefix", "images/")
 	viper.SetDefault("image_storage.force_path_style", false)
@@ -2210,6 +2212,9 @@ func setDefaults() {
 }
 
 func (c *Config) Validate() error {
+	if err := c.MediaReferenceStorage.Validate(); err != nil {
+		return err
+	}
 	jwtSecret := strings.TrimSpace(c.JWT.Secret)
 	if jwtSecret == "" {
 		return fmt.Errorf("jwt.secret is required")

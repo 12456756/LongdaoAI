@@ -65,6 +65,7 @@ type VideoReference struct {
 	APIKeyID      int64  `json:"api_key_id"`
 	GroupID       int64  `json:"group_id"`
 	RelativePath  string `json:"relative_path"`
+	ObjectKey     string `json:"object_key,omitempty"`
 	MimeType      string `json:"mime_type"`
 	ByteLength    int64  `json:"byte_length"`
 	SHA256        string `json:"sha256"`

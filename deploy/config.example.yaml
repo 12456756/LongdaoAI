@@ -1233,3 +1233,13 @@ image_storage:
   presign_expiry_hours: 24
   # 当上游返回的是图片 url 时，下载该图片再转存的字节上限（默认 32MB）
   max_download_bytes: 33554432
+
+# 临时参考图和参考视频，与 image_storage 的成品转存分开。
+# 私有桶应设置 7 天过期规则；只有签名 GET 链接能从公网读取。
+media_reference_storage:
+  enabled: false
+  endpoint: ""
+  public_endpoint: ""
+  bucket: ""
+  access_key_id: ""
+  secret_access_key: ""

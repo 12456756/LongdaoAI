@@ -435,6 +435,8 @@ type OpenAIGatewayService struct {
 	openaiCompatSessionResponses        sync.Map
 	openaiCompatAnthropicDigestSessions sync.Map
 	videoReferenceOnce                  sync.Once
+	mediaReferenceOnce                  sync.Once
+	mediaReferenceStorage               *mediaReferenceStorage
 	videoReferenceRuntime               *videoReferenceRuntime
 	videoReferenceErr                   error
 	videoUploadOnce                     sync.Once
