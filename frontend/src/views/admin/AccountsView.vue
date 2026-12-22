@@ -63,6 +63,10 @@
               </div>
 
               <select v-model="params.upstream_company_id" class="input w-44" aria-label="筛选上游公司" @change="reload()"><option value="">全部上游公司</option><option value="0">未归属</option><option v-for="company in upstreamCompanies" :key="company.id" :value="String(company.id)">{{ company.name }}</option></select>
+              <button type="button" class="btn btn-secondary" @click="openUpstreamCompanies">
+                <Icon name="globe" size="sm" />
+                <span>上游公司</span>
+              </button>
               <!-- More Tools Dropdown -->
               <div class="relative" ref="accountToolsDropdownRef">
                 <button
@@ -477,6 +481,12 @@
     </ConfirmDialog>
     <ErrorPassthroughRulesModal :show="showErrorPassthrough" @close="showErrorPassthrough = false" />
     <TLSFingerprintProfilesModal :show="showTLSFingerprintProfiles" @close="showTLSFingerprintProfiles = false" />
+    <UpstreamCompaniesDialog
+      v-if="showUpstreamCompanies"
+      :companies="upstreamCompanies"
+      @close="showUpstreamCompanies = false"
+      @changed="handleUpstreamCompaniesChanged"
+    />
     <TotpStepUpDialog :controller="accountExportStepUp" />
   </AppLayout>
 </template>
@@ -504,6 +514,7 @@ import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import { CreateAccountModal, EditAccountModal, BulkEditAccountModal, SyncFromCrsModal, TempUnschedStatusModal } from '@/components/account'
 import AccountTableActions from '@/components/admin/account/AccountTableActions.vue'
 import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
+import UpstreamCompaniesDialog from '@/components/admin/account/UpstreamCompaniesDialog.vue'
 import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActionsBar.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 import ImportDataModal from '@/components/admin/account/ImportDataModal.vue'
@@ -887,7 +898,19 @@ const toggleColumn = (key: string) => {
 const isColumnVisible = (key: string) => !hiddenColumns.has(key)
 const shouldIncludeSchedulerScore = () => isColumnVisible('scheduler_score')
 const upstreamCompanies = ref<Company[]>([])
+const showUpstreamCompanies = ref(false)
 async function loadUpstreamCompanies() { try { upstreamCompanies.value = await modelPricingAPI.companies() } catch (e) { appStore.showError(extractApiErrorMessage(e, '读取上游公司列表失败')) } }
+function openUpstreamCompanies() {
+  showUpstreamCompanies.value = true
+  void loadUpstreamCompanies()
+}
+function handleUpstreamCompaniesChanged(deletedId?: number) {
+  if (deletedId !== undefined && params.upstream_company_id === String(deletedId)) {
+    params.upstream_company_id = ''
+    void reload()
+  }
+  void loadUpstreamCompanies()
+}
 function handlePricingAccountCreated() { void loadUpstreamCompanies(); reload() }
 onMounted(loadUpstreamCompanies)
 const syncAccountListDerivedParams = () => {
