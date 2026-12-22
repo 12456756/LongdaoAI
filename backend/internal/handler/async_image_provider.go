@@ -68,6 +68,12 @@ func (h *AsyncImageHandler) tryProviderSubmit(c *gin.Context, key *service.APIKe
 		service.WriteAsyncImageFailure(c, err, nil)
 		return true
 	}
+	if h.openAI.cfg != nil && h.openAI.cfg.Gateway.MediaReferenceURLsOnly {
+		if err := parsed.ValidateHTTPSImageReferences(); err != nil {
+			service.WriteAsyncImageFailure(c, err, nil)
+			return true
+		}
+	}
 	if h.tasks == nil {
 		service.WriteAsyncImageFailure(c, errors.New("Image task storage is unavailable"), nil)
 		return true

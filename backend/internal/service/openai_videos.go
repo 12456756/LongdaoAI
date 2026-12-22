@@ -188,6 +188,10 @@ func (r *OpenAIVideoRequest) UsesUploadedVideoReference() bool {
 	return r.uploadedReference
 }
 
+func (r *OpenAIVideoRequest) HasVideoReferenceContent() bool {
+	return len(r.referenceContent) != 0
+}
+
 // Unknown providers have no reliable default rate card; require administrator pricing.
 func (s *OpenAIGatewayService) CheckVideoPricing(ctx context.Context, apiKey *APIKey, account *Account, model, mappedModel, resolution string) error {
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {

@@ -536,6 +536,9 @@ func ProvideAPIKeyAuthCacheInvalidator(apiKeyService *APIKeyService) APIKeyAuthC
 // The background synchronous adapter requires object storage. The Naoshengyun
 // provider adapter uses this Redis store without enabling the background adapter.
 func ProvideImageTaskService(store ImageTaskStore, storage ImageStorage, cfg *config.Config) *ImageTaskService {
+	if cfg.Gateway.MediaReferenceURLsOnly {
+		return NewImageTaskService(store)
+	}
 	if !cfg.ImageStorage.Active() {
 		if cfg.ImageStorage.Enabled {
 			logger.L().Warn("image_storage credentials are incomplete; background synchronous image tasks are disabled")

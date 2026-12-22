@@ -63,6 +63,33 @@ func TestLegacyReferenceVideoDispatchAndIdempotency(t *testing.T) {
 	require.Equal(t, 1, calls)
 }
 
+func TestHTTPSVideoReferences(t *testing.T) {
+	for _, tc := range []struct {
+		name, reference string
+		allowed         bool
+	}{
+		{"SEP signed URL", `"url":"https://media.example/ref.mp4?token=sample"`, true},
+		{"old SEP upload", `"reference_id":"vref_0123456789abcdef0123456789abcdef"`, true},
+		{"plain HTTP", `"url":"http://media.example/ref.mp4"`, false},
+		{"provider asset", `"url":"asset://ref_123"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"seedance-2.5","seconds":5,"metadata":{"content":[
+				{"type":"video_url","video_url":{` + tc.reference + `},"role":"reference_video"}
+			]}}`)
+			request, err := ParseOpenAIVideoRequest(body, "application/json")
+			require.NoError(t, err)
+			require.True(t, request.HasVideoReferenceContent())
+			require.NoError(t, request.ValidateVideoReferences(VideoProtocolLegacy, VideoOperationVideo))
+			if tc.allowed {
+				require.NoError(t, request.ValidateHTTPSVideoReferences())
+			} else {
+				require.Error(t, request.ValidateHTTPSVideoReferences())
+			}
+		})
+	}
+}
+
 func TestLegacyReferenceVideoLimits(t *testing.T) {
 	media := func(kind string, count int) string {
 		item := fmt.Sprintf(`{"type":%q,%q:{"url":"asset://tva_asset"},"role":%q}`, kind+"_url", kind+"_url", "reference_"+kind)

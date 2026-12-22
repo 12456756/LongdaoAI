@@ -28,6 +28,8 @@ services:
       SERVER_PORT: "8080"
       SERVER_MODE: release
       SERVER_FRONTEND_URL: https://yutong.longdaoec.com
+      GATEWAY_MEDIA_REFERENCE_URLS_ONLY: "${GATEWAY_MEDIA_REFERENCE_URLS_ONLY:-true}"
+      IMAGE_STORAGE_ENABLED: "false"
       DATABASE_HOST: postgres
       DATABASE_PORT: "5432"
       DATABASE_USER: longdao_yutong

@@ -266,6 +266,26 @@ func TestAsyncImageReferencesAndStrictParsing(t *testing.T) {
 	}
 }
 
+func TestAsyncImageHTTPSReferencePreservesSignature(t *testing.T) {
+	const signed = "https://media.example/reference.png?expires=123&token=sample%2Bsignature"
+	body := []byte(`{"model":"gpt-image-2","prompt":"ocean","response_format":"url","images":[{"image_url":"` + signed + `"}]}`)
+	c, _ := videoTestContext(http.MethodPost, "/v1/images/edits/async", body, "application/json")
+	svc := &OpenAIGatewayService{}
+	parsed, err := svc.ParseAsyncImageRequest(c, body)
+	require.NoError(t, err)
+	require.NoError(t, parsed.ValidateHTTPSImageReferences())
+	payload, err := BuildAsyncImagePayload(parsed, parsed.Model, 0)
+	require.NoError(t, err)
+	var upstream struct {
+		URLs []string `json:"image_urls"`
+	}
+	require.NoError(t, json.Unmarshal(payload, &upstream))
+	require.Equal(t, []string{signed}, upstream.URLs)
+
+	parsed.InputImageURLs = []string{"data:image/png;base64,AAAA"}
+	require.Error(t, parsed.ValidateHTTPSImageReferences())
+}
+
 type asyncDownloadTransport func(*http.Request) (*http.Response, error)
 
 func (f asyncDownloadTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

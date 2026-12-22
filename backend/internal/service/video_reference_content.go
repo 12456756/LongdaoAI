@@ -115,6 +115,20 @@ func parseVideoReferenceContent(raw []byte, prompt, operation string) ([]videoRe
 	return items, nil
 }
 
+// Uploaded video IDs remain readable while legacy references are draining.
+func (r *OpenAIVideoRequest) ValidateHTTPSVideoReferences() error {
+	for _, item := range r.legacyReferences {
+		media := item.mediaURL()
+		if media == nil || media.ReferenceID != "" {
+			continue
+		}
+		if !strings.HasPrefix(media.URL, "https://") || !validVideoReferenceURL(media.URL) {
+			return videoError(422, "invalid_video_reference", "Reference media must use a public HTTPS URL.")
+		}
+	}
+	return nil
+}
+
 func validateVideoReferenceCounts(items []videoReferenceContent, model string) error {
 	imageLimit, videoLimit, audioLimit := 9, 3, 3
 	if model == "seedance-2.5" {

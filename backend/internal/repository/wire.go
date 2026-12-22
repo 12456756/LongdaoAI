@@ -177,7 +177,7 @@ func ProvideEnt(cfg *config.Config) (*ent.Client, error) {
 // ProvideImageStorage 提供异步图片任务结果转存所用的对象存储实现。
 // 仅当开关打开且 S3 凭证齐全时返回具体实现，否则返回 nil（功能整体禁用）。
 func ProvideImageStorage(cfg *config.Config) (service.ImageStorage, error) {
-	if !cfg.ImageStorage.Active() {
+	if cfg.Gateway.MediaReferenceURLsOnly || !cfg.ImageStorage.Active() {
 		return nil, nil
 	}
 	store, err := NewS3ImageStorage(context.Background(), &cfg.ImageStorage)

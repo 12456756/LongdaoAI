@@ -85,6 +85,10 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		return
 	}
 	if !h.enabled() {
+		if h.openAI != nil && h.openAI.cfg != nil && h.openAI.cfg.Gateway.MediaReferenceURLsOnly {
+			imageTaskJSONError(c, http.StatusNotFound, "async_image_protocol_unavailable", "This model requires an account with a native asynchronous image protocol.")
+			return
+		}
 		imageTaskJSONError(c, http.StatusNotFound, "not_found_error", "async image tasks are not enabled for this account; configure naoshengyun_gpt_async or object storage")
 		return
 	}
@@ -136,7 +140,8 @@ func (h *AsyncImageHandler) Get(c *gin.Context) {
 	if h.tryProviderRead(c, apiKey, false) {
 		return
 	}
-	if !h.enabled() {
+	canReadPreviousTasks := h.openAI != nil && h.openAI.cfg != nil && h.openAI.cfg.Gateway.MediaReferenceURLsOnly
+	if !h.enabled() && !canReadPreviousTasks {
 		imageTaskJSONError(c, http.StatusNotFound, "not_found_error", "async image tasks are not enabled")
 		return
 	}

@@ -84,6 +84,7 @@ func (h *OpenAIGatewayHandler) Videos(c *gin.Context) {
 	var request *service.OpenAIVideoRequest
 	var body []byte
 	var err error
+	referenceURLsOnly := h.cfg != nil && h.cfg.Gateway.MediaReferenceURLsOnly
 	requestModel := ""
 	var channelMapping service.ChannelMappingResult
 	if create {
@@ -131,6 +132,13 @@ func (h *OpenAIGatewayHandler) Videos(c *gin.Context) {
 			return
 		}
 		defer request.Close()
+		if referenceURLsOnly && !request.HasVideoReferenceContent() &&
+			(request.VideoBillingOperation() != service.VideoOperationText ||
+				c.GetHeader("X-Video-Operation") == service.VideoOperationImage ||
+				c.GetHeader("X-Video-Operation") == service.VideoOperationVideo) {
+			service.WriteVideoError(c, http.StatusUnprocessableEntity, "media_reference_url_required", "Submit HTTPS reference URLs in metadata.content.")
+			return
+		}
 		requestModel = request.Model
 		if done, replayErr := h.gatewayService.ReplayVideoCreate(ctx, c, apiKey, request); replayErr != nil {
 			service.WriteVideoFailure(c, replayErr)
@@ -183,7 +191,7 @@ func (h *OpenAIGatewayHandler) Videos(c *gin.Context) {
 	var selection *service.AccountSelectionResult
 	if create {
 		var excluded map[int64]struct{}
-		if request.UsesUploadedVideoReference() {
+		if request.UsesUploadedVideoReference() || (referenceURLsOnly && request.HasVideoReferenceContent()) {
 			excluded = make(map[int64]struct{})
 		}
 		for {
@@ -238,6 +246,9 @@ func (h *OpenAIGatewayHandler) Videos(c *gin.Context) {
 		var err error
 		if managedReferences {
 			err = request.ValidateVideoReferences(account.VideoProtocol(), c.GetHeader("X-Video-Operation"))
+			if err == nil && referenceURLsOnly {
+				err = request.ValidateHTTPSVideoReferences()
+			}
 		} else {
 			err = request.PrepareNativeVideoUpload()
 		}

@@ -16,3 +16,9 @@
 3. 先从现有 Caddy 容器验证新端口可达。只有宇彤实例健康、数据库迁移和出网验证都通过、且正式服务健康时，才准备开放域名。备份现有 Caddyfile，把 `Caddyfile.site` 新增到正式 Longdao 蓝绿标记块之外；检查完整候选配置只多一个站点，校验后热加载，不重启 Caddy。复查宇彤和正式域名的 HTTPS 健康检查，以及宇彤 SEP 的访问。若正式服务异常，立即恢复备份配置并热加载。回退保留宇彤的数据。
 4. 配置宇彤独立的上游凭据、对话/图片/视频分组、模型报价和额度。登记 `sep-yuutong` 的签名、加密公钥及余额回调 `https://ai.yuutong.com/api/compute-integration/balance-events`。余额通知使用新实例的验签公钥和 `yutong-events-v1`。在正式切换前核对现有宇彤 SEP 是否有旧实例未完任务或账单。
 5. 用新实例签发的模型目录 Key 验证 `GET /v1/models`，然后联调签名、企业开户、对话、图片、视频、人民币账单和余额通知。验收后才替换宇彤 SEP 后端镜像、凭据和验签公钥；现有宇彤 SEP 用户访问域名不变。
+
+## SEP 素材存储切换
+
+宇彤 Compose 默认开启 `GATEWAY_MEDIA_REFERENCE_URLS_ONLY`，并关闭图片结果的 S3 存储。部署包含该开关的算力镜像前，先让 SEP 改用签名 HTTPS 地址。需要分批切换时，可在宇彤 `.env` 暂设 `GATEWAY_MEDIA_REFERENCE_URLS_ONLY=false`。
+
+异步改图提交 `images[].image_url`。Seedance 和 HappyWan 图生视频、视频生视频通过 `POST /v1/videos` 的 `metadata.content` 提交 `image_url.url` 或 `video_url.url`，沿用原报价和任务接口。宇彤开启该开关后，`POST /v1/videos/references` 返回 410，生成接口的 multipart 请求返回 415。旧 `vref_` 仍可读取。等旧素材和在途任务全部结束，再移除 `video-inputs` 挂载。

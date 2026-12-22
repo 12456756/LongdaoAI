@@ -90,6 +90,23 @@ type OpenAIImagesRequest struct {
 	bodyHash           string
 }
 
+func (r *OpenAIImagesRequest) ValidateHTTPSImageReferences() error {
+	if len(r.Uploads) != 0 || r.MaskUpload != nil {
+		return imageLocalError(http.StatusUnsupportedMediaType, "media_reference_url_required", "Submit HTTPS reference URLs in images[].image_url.")
+	}
+	if r.MaskImageURL != "" {
+		if _, err := validateAsyncImageDownloadURL(r.MaskImageURL); err != nil {
+			return imageLocalError(http.StatusUnprocessableEntity, "invalid_reference_url", "Reference image masks must use a public HTTPS URL.")
+		}
+	}
+	for _, imageURL := range r.InputImageURLs {
+		if _, err := validateAsyncImageDownloadURL(imageURL); err != nil {
+			return imageLocalError(http.StatusUnprocessableEntity, "invalid_reference_url", "Reference images must use public HTTPS URLs.")
+		}
+	}
+	return nil
+}
+
 func (r *OpenAIImagesRequest) ModerationBody() []byte {
 	if r == nil {
 		return nil
