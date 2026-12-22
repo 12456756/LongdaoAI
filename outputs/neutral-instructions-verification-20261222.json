@@ -1,0 +1,58 @@
+{
+  "date": "2026-12-22",
+  "placeholder": "Follow the instructions and conversation provided by the client.",
+  "build": "passed",
+  "packages": {
+    "github.com/Wei-Shaw/sub2api/internal/pkg/openai": {
+      "status": "pass",
+      "passed_test_entries": 141
+    },
+    "github.com/Wei-Shaw/sub2api/internal/pkg/apicompat": {
+      "status": "pass",
+      "passed_test_entries": 336
+    },
+    "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2": {
+      "status": "pass",
+      "passed_test_entries": 44
+    },
+    "github.com/Wei-Shaw/sub2api/internal/server/routes": {
+      "status": "pass",
+      "passed_test_entries": 37
+    },
+    "github.com/Wei-Shaw/sub2api/internal/handler": {
+      "status": "pass",
+      "passed_test_entries": 1200
+    },
+    "github.com/Wei-Shaw/sub2api/internal/service": {
+      "status": "pass",
+      "passed_test_entries": 8811
+    }
+  },
+  "passed_test_entries_including_subtests": 10569,
+  "excluded_tests": [
+    {
+      "name": "TestContentModerationRuntimeSnapshotRefreshFailureKeepsStaleConfig",
+      "reason": "existing content moderation cache refresh expectation timed out; failed in extended and targeted runs; module unchanged"
+    },
+    {
+      "name": "TestVideoContractHTTPCreateLookupCancelAndOwnership",
+      "reason": "SEP video poll lease UPDATE missing from SQL mock expectations; reproduced in isolated rerun; video code unchanged"
+    }
+  ],
+  "paid_calls": 0,
+  "service_restarted": false,
+  "additional_validation": {
+    "internal/pkg/antigravity_full_package": {
+      "status": "pass",
+      "passed_test_entries": 175
+    },
+    "adapter_and_account_probe_targeted": {
+      "status": "pass",
+      "passed_test_entries": 194
+    },
+    "antigravity_and_neutral_targeted": {
+      "status": "pass",
+      "passed_test_entries": 130
+    }
+  }
+}

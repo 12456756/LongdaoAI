@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-
-	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
 var codexModelMap = map[string]string{
@@ -219,17 +217,14 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 	}
 
 	// ChatGPT internal Codex endpoint does not accept role:"system".
-	// Keep the guidance in input as developer for Responses JSON mode, and
-	// also mirror it into instructions because Codex OAuth requires it.
+	// Keep the guidance in input as developer without duplicating it into
+	// instructions or changing existing client instructions.
 	if extractSystemMessagesFromInput(reqBody) {
 		result.Modified = true
 	}
 
 	// instructions 处理逻辑：根据是否是 Codex CLI 分别调用不同方法
 	if !opts.SkipDefaultInstructions && applyInstructions(reqBody, opts.IsCodexCLI) {
-		result.Modified = true
-	}
-	if isCodexSparkModel(normalizedModel) && applyCodexSparkImageUnsupportedInstructions(reqBody) {
 		result.Modified = true
 	}
 	// gpt-5.3-codex-spark rejects the image_generation tool upstream (HTTP 400,
@@ -1106,44 +1101,25 @@ func extractTextFromContent(content any) string {
 	}
 }
 
-// extractSystemMessagesFromInput scans input for role=="system", maps those
-// items to developer, and mirrors their text into reqBody["instructions"].
-// It preserves the input items so Responses JSON mode can still see JSON
-// instructions in input messages.
+// extractSystemMessagesFromInput adapts system roles required by the OAuth
+// endpoint. Text stays in input; never duplicate it into client instructions.
 func extractSystemMessagesFromInput(reqBody map[string]any) bool {
 	input, ok := reqBody["input"].([]any)
-	if !ok || len(input) == 0 {
+	if !ok {
 		return false
 	}
-
-	var systemTexts []string
 	modified := false
 	for _, item := range input {
-		m, ok := item.(map[string]any)
+		message, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
-		if role, _ := m["role"].(string); role != "system" {
-			continue
-		}
-		m["role"] = "developer"
-		modified = true
-		if text := extractTextFromContent(m["content"]); text != "" {
-			systemTexts = append(systemTexts, text)
+		if role, _ := message["role"].(string); role == "system" {
+			message["role"] = "developer"
+			modified = true
 		}
 	}
-
-	if len(systemTexts) == 0 {
-		return modified
-	}
-
-	extracted := strings.Join(systemTexts, "\n\n")
-	if existing, ok := reqBody["instructions"].(string); ok && strings.TrimSpace(existing) != "" {
-		reqBody["instructions"] = extracted + "\n\n" + existing
-	} else {
-		reqBody["instructions"] = extracted
-	}
-	return true
+	return modified
 }
 
 func extractPromptLikeInstructionsFromInput(reqBody map[string]any) string {
@@ -1170,14 +1146,9 @@ func extractPromptLikeInstructionsFromInput(reqBody map[string]any) string {
 
 // defaultCodexSynthInstructions 返回合成路径在 instructions 为空时应填入的默认提示词。
 //
-// 按 model 选择真实 Codex CLI 的 base instructions（codex 系→GPT-5-Codex，
-// gpt-5.2→GPT-5.2，gpt-5.1/gpt-5→GPT-5.1），使合成请求在提示词层面贴近真实 Codex 行为；
-// 若内嵌 prompt 意外为空，回退到最小占位符以保证字段非空。
-func defaultCodexSynthInstructions(model string) string {
-	if instructions := strings.TrimSpace(openai.CodexBaseInstructionsForModel(model)); instructions != "" {
-		return instructions
-	}
-	return "You are a helpful coding assistant."
+// 所有模型统一使用最小兼容占位，不注入模型身份或行为要求。
+func defaultCodexSynthInstructions(_ string) string {
+	return neutralGatewayInstructions
 }
 
 // ensureCodexReasoningInclude 在请求带 reasoning 时补齐 include:["reasoning.encrypted_content"]。
@@ -1251,12 +1222,7 @@ func applyCodexClientMetadata(reqBody map[string]any, account *Account) bool {
 
 // applyInstructions 处理 instructions 字段：仅在 instructions 为空时填充默认值。
 func applyInstructions(reqBody map[string]any, isCodexCLI bool) bool {
-	if !isInstructionsEmpty(reqBody) {
-		return false
-	}
-	model, _ := reqBody["model"].(string)
-	reqBody["instructions"] = defaultCodexSynthInstructions(model)
-	return true
+	return ensureNeutralInstructions(reqBody)
 }
 
 // isInstructionsEmpty 检查 instructions 字段是否为空

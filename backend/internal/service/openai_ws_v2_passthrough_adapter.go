@@ -246,6 +246,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if err := validateOpenAIWSBearerToken(account, token); err != nil {
 		return err
 	}
+	neutralFirstMessage, neutralErr := ensureNeutralInstructionsBytes(firstClientMessage)
+	if neutralErr != nil {
+		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, neutralErr.Error(), neutralErr)
+	}
+	firstClientMessage = neutralFirstMessage
 	if account.IsOpenAIOAuth() && isOpenAIResponsesLiteWebSocketPayload(firstClientMessage) {
 		liteFirstMessage, _, liteErr := normalizeOpenAIResponsesLiteToolsPayload(firstClientMessage)
 		if liteErr != nil {
@@ -437,6 +442,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				return payload, nil, nil
 			}
 			if strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "response.create" {
+				neutralPayload, neutralErr := ensureNeutralInstructionsBytes(payload)
+				if neutralErr != nil {
+					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, neutralErr.Error(), neutralErr)
+				}
+				payload = neutralPayload
 				if account.IsOpenAIOAuth() && isOpenAIResponsesLiteWebSocketPayload(payload) {
 					litePayload, _, liteErr := normalizeOpenAIResponsesLiteToolsPayload(payload)
 					if liteErr != nil {

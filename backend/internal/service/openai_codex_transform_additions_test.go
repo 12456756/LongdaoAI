@@ -1,7 +1,6 @@
 package service
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -58,11 +57,9 @@ func TestApplyCodexClientMetadata(t *testing.T) {
 	require.Equal(t, "dev-xyz", cm3["x-codex-installation-id"])
 }
 
-// defaultCodexSynthInstructions：按模型选用真实 Codex base prompt。
+// All model families use the same neutral empty-field placeholder.
 func TestDefaultCodexSynthInstructionsModelAware(t *testing.T) {
-	require.True(t, strings.Contains(defaultCodexSynthInstructions("gpt-5-codex"), "You are Codex, based on GPT-5"))
-	require.True(t, strings.Contains(defaultCodexSynthInstructions("gpt-5.5"), "You are Codex, a coding agent based on GPT-5"))
-	require.False(t, strings.Contains(defaultCodexSynthInstructions("gpt-5.5"), "You are GPT-5.1 running in the Codex CLI"))
-	require.True(t, strings.Contains(defaultCodexSynthInstructions("gpt-5.2"), "You are GPT-5.2 running in the Codex CLI"))
-	require.True(t, strings.Contains(defaultCodexSynthInstructions("gpt-5.1"), "You are GPT-5.1 running in the Codex CLI"))
+	for _, model := range []string{"gpt-5-codex", "gpt-5.5", "gpt-5.2", "gpt-5.1", "gpt-6.2-sol", "unknown"} {
+		require.Equal(t, neutralGatewayInstructions, defaultCodexSynthInstructions(model))
+	}
 }

@@ -858,7 +858,7 @@ func TestValidateCodexSparkInputAllowsTextOnly(t *testing.T) {
 	require.NoError(t, validateCodexSparkInput(reqBody, "gpt-5.3-codex-spark"))
 }
 
-func TestApplyCodexOAuthTransform_AddsSparkImageUnsupportedInstructions(t *testing.T) {
+func TestApplyCodexOAuthTransform_PreservesSparkInstructions(t *testing.T) {
 	reqBody := map[string]any{
 		"model":        "gpt-5.3-codex-spark",
 		"instructions": "existing instructions",
@@ -871,9 +871,8 @@ func TestApplyCodexOAuthTransform_AddsSparkImageUnsupportedInstructions(t *testi
 	instructions, ok := reqBody["instructions"].(string)
 	require.True(t, ok)
 	require.Contains(t, instructions, "existing instructions")
-	require.Contains(t, instructions, codexSparkImageUnsupportedMarker)
-	require.Contains(t, instructions, "does not support image generation")
-	require.Contains(t, instructions, "switch to a non-Spark Codex model")
+	require.Equal(t, "existing instructions", instructions)
+	require.NotContains(t, instructions, codexSparkImageUnsupportedMarker)
 	require.NotContains(t, instructions, codexImageGenerationBridgeMarker)
 }
 
@@ -1255,7 +1254,7 @@ func TestApplyCodexOAuthTransform_CodexCLI_SuppliesDefaultWhenEmpty(t *testing.T
 	require.True(t, result.Modified)
 }
 
-func TestApplyCodexOAuthTransform_GPT55SuppliesModelSpecificInstructions(t *testing.T) {
+func TestApplyCodexOAuthTransform_GPT55SuppliesNeutralInstructions(t *testing.T) {
 	reqBody := map[string]any{
 		"model":        "gpt-5.5",
 		"instructions": "   ",
@@ -1265,7 +1264,7 @@ func TestApplyCodexOAuthTransform_GPT55SuppliesModelSpecificInstructions(t *test
 
 	instructions, ok := reqBody["instructions"].(string)
 	require.True(t, ok)
-	require.Contains(t, instructions, "You are Codex, a coding agent based on GPT-5")
+	require.Equal(t, neutralGatewayInstructions, instructions)
 	require.NotContains(t, instructions, "You are GPT-5.1 running in the Codex CLI")
 	require.True(t, result.Modified)
 }
@@ -1364,7 +1363,7 @@ func TestExtractSystemMessagesFromInput(t *testing.T) {
 		user, ok := input[1].(map[string]any)
 		require.True(t, ok)
 		require.Equal(t, "user", user["role"])
-		require.Equal(t, "You are an assistant.", reqBody["instructions"])
+		require.NotContains(t, reqBody, "instructions")
 	})
 
 	t.Run("array content system message", func(t *testing.T) {
@@ -1380,7 +1379,7 @@ func TestExtractSystemMessagesFromInput(t *testing.T) {
 		}
 		result := extractSystemMessagesFromInput(reqBody)
 		require.True(t, result)
-		require.Equal(t, "Be helpful.", reqBody["instructions"])
+		require.NotContains(t, reqBody, "instructions")
 		input, ok := reqBody["input"].([]any)
 		require.True(t, ok)
 		require.Len(t, input, 1)
@@ -1390,7 +1389,7 @@ func TestExtractSystemMessagesFromInput(t *testing.T) {
 		require.Equal(t, []any{
 			map[string]any{"type": "text", "text": "Be helpful."},
 		}, msg["content"])
-		require.Equal(t, "Be helpful.", reqBody["instructions"])
+		require.NotContains(t, reqBody, "instructions")
 	})
 
 	t.Run("multiple system messages concatenated", func(t *testing.T) {
@@ -1403,7 +1402,7 @@ func TestExtractSystemMessagesFromInput(t *testing.T) {
 		}
 		result := extractSystemMessagesFromInput(reqBody)
 		require.True(t, result)
-		require.Equal(t, "First.\n\nSecond.", reqBody["instructions"])
+		require.NotContains(t, reqBody, "instructions")
 		input, ok := reqBody["input"].([]any)
 		require.True(t, ok)
 		require.Len(t, input, 3)
@@ -1416,7 +1415,7 @@ func TestExtractSystemMessagesFromInput(t *testing.T) {
 		user, ok := input[2].(map[string]any)
 		require.True(t, ok)
 		require.Equal(t, "user", user["role"])
-		require.Equal(t, "First.\n\nSecond.", reqBody["instructions"])
+		require.NotContains(t, reqBody, "instructions")
 	})
 
 	t.Run("mixed system and non-system preserves non-system", func(t *testing.T) {
@@ -1441,10 +1440,10 @@ func TestExtractSystemMessagesFromInput(t *testing.T) {
 		third, ok := input[2].(map[string]any)
 		require.True(t, ok)
 		require.Equal(t, "assistant", third["role"])
-		require.Equal(t, "Sys prompt.", reqBody["instructions"])
+		require.NotContains(t, reqBody, "instructions")
 	})
 
-	t.Run("existing instructions prepended", func(t *testing.T) {
+	t.Run("existing instructions preserved", func(t *testing.T) {
 		reqBody := map[string]any{
 			"input": []any{
 				map[string]any{"role": "system", "content": "Extracted."},
@@ -1454,7 +1453,7 @@ func TestExtractSystemMessagesFromInput(t *testing.T) {
 		}
 		result := extractSystemMessagesFromInput(reqBody)
 		require.True(t, result)
-		require.Equal(t, "Extracted.\n\nExisting instructions.", reqBody["instructions"])
+		require.Equal(t, "Existing instructions.", reqBody["instructions"])
 		input, ok := reqBody["input"].([]any)
 		require.True(t, ok)
 		msg, ok := input[0].(map[string]any)
@@ -1527,7 +1526,7 @@ func TestApplyCodexOAuthTransform_ExtractsSystemMessages(t *testing.T) {
 	user, ok := input[1].(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, "user", user["role"])
-	require.Equal(t, "You are a coding assistant.", reqBody["instructions"])
+	require.Equal(t, neutralGatewayInstructions, reqBody["instructions"])
 }
 
 func TestApplyCodexOAuthTransform_JsonObjectKeepsJsonInstructionInInput(t *testing.T) {
@@ -1555,7 +1554,7 @@ func TestApplyCodexOAuthTransform_JsonObjectKeepsJsonInstructionInInput(t *testi
 	require.True(t, result.Modified)
 	instructions, ok := reqBody["instructions"].(string)
 	require.True(t, ok)
-	require.Contains(t, instructions, "JSON")
+	require.Equal(t, neutralGatewayInstructions, instructions)
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
 	require.Len(t, input, 2)

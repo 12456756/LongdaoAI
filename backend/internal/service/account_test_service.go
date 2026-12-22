@@ -1353,7 +1353,7 @@ func createGeminiTestPayload(modelID string, prompt string) []byte {
 		},
 		"systemInstruction": map[string]any{
 			"parts": []map[string]any{
-				{"text": "You are a helpful AI assistant."},
+				{"text": neutralGatewayInstructions},
 			},
 		},
 	}
@@ -1465,8 +1465,8 @@ func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
 		payload["store"] = false
 	}
 
-	// All accounts require instructions for Responses API
-	payload["instructions"] = openai.DefaultInstructions
+	// Use the same neutral compatibility instructions as normal forwarding.
+	payload["instructions"] = neutralGatewayInstructions
 
 	return payload
 }

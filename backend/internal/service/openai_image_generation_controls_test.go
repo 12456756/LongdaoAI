@@ -126,7 +126,7 @@ func TestOpenAIGatewayServiceForward_CodexImageInjectionRespectsGroupCapability(
 			}
 			require.Equal(t, expectedLiteHeader, upstream.lastReq.Header.Get(responsesLiteHeader))
 			instructions := gjson.GetBytes(upstream.lastBody, "instructions").String()
-			require.Equal(t, tt.wantInjected, strings.Contains(instructions, "image_generation"))
+			require.Equal(t, neutralGatewayInstructions, instructions)
 			toolChoice := gjson.GetBytes(upstream.lastBody, "tool_choice")
 			require.Equal(t, tt.wantInjected, toolChoice.Exists())
 			if tt.wantInjected {
@@ -312,7 +312,7 @@ func TestOpenAIGatewayServiceForward_ChannelBridgeOverrideEnablesCodexInjection(
 	require.True(t, gjson.GetBytes(upstream.lastBody, `tools.#(type=="image_generation")`).Exists())
 	require.Equal(t, "auto", gjson.GetBytes(upstream.lastBody, "tool_choice").String())
 	instructions := gjson.GetBytes(upstream.lastBody, "instructions").String()
-	require.Contains(t, instructions, "image_generation")
+	require.Equal(t, neutralGatewayInstructions, instructions)
 }
 
 func TestOpenAIGatewayServiceForward_CodexBridgeDoesNotInjectHostedToolAlongsideImageGenNamespace(t *testing.T) {
