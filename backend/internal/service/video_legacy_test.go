@@ -256,12 +256,14 @@ func TestLegacyVideoCreateReplayAndQuery(t *testing.T) {
 func TestLegacyVideoForwardsSpecificationsWithoutCapabilityConfig(t *testing.T) {
 	for _, spec := range []struct {
 		name       string
+		model      string
 		resolution string
 		ratio      string
 		audio      bool
 	}{
-		{name: "current SEP request", resolution: "720p", ratio: "16:9", audio: true},
-		{name: "provider validates other specifications", resolution: "1080p", ratio: "9:16", audio: false},
+		{name: "current SEP request", model: "seedance-2.0", resolution: "720p", ratio: "16:9", audio: true},
+		{name: "provider validates other specifications", model: "seedance-2.0", resolution: "1080p", ratio: "9:16", audio: false},
+		{name: "previously unlisted model", model: "seedance-2.5-flash", resolution: "720p", ratio: "16:9", audio: true},
 	} {
 		t.Run(spec.name, func(t *testing.T) {
 			calls := 0
@@ -273,13 +275,13 @@ func TestLegacyVideoForwardsSpecificationsWithoutCapabilityConfig(t *testing.T) 
 					Params map[string]any `json:"params"`
 				}
 				require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-				require.Equal(t, "seedance-2.0", body.Model)
+				require.Equal(t, spec.model, body.Model)
 				require.Equal(t, spec.resolution, body.Params["resolution"])
 				require.Equal(t, spec.ratio, body.Params["ratio"])
 				require.Equal(t, spec.audio, body.Params["generate_audio"])
-				return legacyTestResponse(http.StatusAccepted, "seedance-2.0", "queued", ""), nil
+				return legacyTestResponse(http.StatusAccepted, spec.model, "queued", ""), nil
 			}}}
-			body := []byte(fmt.Sprintf(`{"model":"seedance-2.0","prompt":"waves","seconds":4,"resolution":%q,"aspect_ratio":%q,"generate_audio":%t}`, spec.resolution, spec.ratio, spec.audio))
+			body := []byte(fmt.Sprintf(`{"model":%q,"prompt":"waves","seconds":4,"resolution":%q,"aspect_ratio":%q,"generate_audio":%t}`, spec.model, spec.resolution, spec.ratio, spec.audio))
 			request, err := ParseOpenAIVideoRequest(body, "application/json")
 			require.NoError(t, err)
 			c, w := videoTestContext(http.MethodPost, "/v1/videos", body, "application/json")

@@ -263,11 +263,6 @@ func (s *OpenAIGatewayService) legacyParams(request *OpenAIVideoRequest, model, 
 	if request.otherFiles != 0 || len(request.moderation.InputImageURLs) != 0 {
 		return nil, nil, videoError(422, "unsupported_parameter", "Only input_reference image uploads are supported")
 	}
-	switch model {
-	case "seedance-2.0", "seedance-2.0-fast", "seedance-2.0-mini", "seedance-2.5":
-	default:
-		return nil, nil, videoError(422, "unsupported_spec", "Unsupported legacy video model")
-	}
 	if err := request.ValidateVideoReferences(VideoProtocolLegacy, operation); err != nil {
 		return nil, nil, err
 	}
